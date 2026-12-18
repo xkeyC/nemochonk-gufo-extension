@@ -1,5 +1,7 @@
 // NemoChonk's text front end: the tekken tokenizer, the V15 chat format and the tool-call dialect.
 #pragma once
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <gufo/ext/text.hpp>
 #include <string>
@@ -11,7 +13,7 @@ namespace gufo::models::nemochonk {
 
 // Control tokens of the chat format.
 enum Token : std::int32_t {
-  kBos = 1, kEos = 2, kInst = 3, kInstEnd = 4, kTools = 5, kToolsEnd = 6, kResults = 7, kResultsEnd = 8, kCalls = 9,
+  kBos = 1, kEos = 2, kInst = 3, kInstEnd = 4, kTools = 5, kToolsEnd = 6, kResults = 7, kResultsEnd = 8, kCalls = 9, kImg = 10, kImgBreak = 12, kImgEnd = 13,
   kSystem = 17, kSystemEnd = 18, kArgs = 32, kThink = 34, kThinkEnd = 35, kSettings = 36, kSettingsEnd = 37,
 };
 // gufo's tool markers must contain '<', so the two control tokens of a call are streamed under other names.
@@ -36,8 +38,14 @@ class Tokenizer {
   std::int32_t specials_{0}; std::size_t longest_special_{0};
 };
 
-// The prompt of a chat request. Throws std::invalid_argument for one the format has no place for.
-std::vector<std::int32_t> RenderChat(const Tokenizer &tokenizer, const ext::ChatRequest &request);
+// The images of a chat request: the token grid (rows, cols) of each one in message order, given; and where each one's span of
+// rows x (cols + 1) tokens starts in the prompt, filled in by RenderChat.
+struct ImageLayout {
+  std::vector<std::array<int, 2>> grids;
+  std::vector<std::size_t> offsets;
+};
+// The prompt of a chat request. Throws std::invalid_argument for one the format has no place for, or for images without `images`.
+std::vector<std::int32_t> RenderChat(const Tokenizer &tokenizer, const ext::ChatRequest &request, ImageLayout *images = nullptr);
 ext::ToolDialect MakeToolDialect();
 
 }  // namespace gufo::models::nemochonk

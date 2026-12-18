@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "vision.hpp"
+
 namespace gufo::models::nemochonk {
 
 // Mixers: M gated DeltaProduct, * sparse MQA. Feed-forward: E latent mixture of experts, - dense.
@@ -26,6 +28,11 @@ class Engine {
   Engine(const Engine &) = delete;
 
   int context() const; int chunk() const; int vocab() const;
+  static constexpr int kDim = 3072;
+  // The vision encoder, loaded when the checkpoint has one (and NEMOCHONK_VISION is not 0).
+  bool vision() const;
+  // The embeddings of an image's [IMG] tokens: image.embeddings() rows of kDim bf16 values.
+  void EncodeImage(const VisionImage &image, std::vector<std::uint16_t> *rows);
   std::size_t weight_bytes() const; std::size_t scratch_bytes() const; std::size_t session_bytes() const;
 
   Session *Create(); void Destroy(Session *);
@@ -34,8 +41,12 @@ class Engine {
   int Position(const Session *) const;
 
   // Appends up to chunk() tokens; returns the logits after the last one. `each`, if given, gets every token's logits (tests).
+  // Image inputs of an Append: a token whose `use` byte is set takes its row of `rows` (kDim bf16 values a token) in place of
+  // its token embedding, in the text model and in the MTP layer alike.
+  struct Inputs { const std::uint16_t *rows; const std::uint8_t *use; };
   using Logits = std::vector<float>;
-  void Append(Session *, std::span<const std::int32_t> tokens, Logits *logits, const std::function<void(int, const float *)> &each = {});
+  void Append(Session *, std::span<const std::int32_t> tokens, Logits *logits, const std::function<void(int, const float *)> &each = {},
+              const Inputs *inputs = nullptr);
   // Drafts up to `drafts` tokens after `pending` and evaluates them all. `logits` gets 1 + drafts rows; returns the drafts.
   std::vector<std::int32_t> Verify(Session *, std::int32_t pending, int drafts, Logits *logits);
   // Keeps `pending` and the first `accepted` drafts of the last Verify.

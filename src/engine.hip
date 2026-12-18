@@ -22,6 +22,7 @@
 #include <unordered_map>
 
 #include "kernels.hpp"
+#include "vision_encoder.hpp"
 
 namespace gufo::models::nemochonk {
 namespace {
@@ -97,6 +98,8 @@ struct Engine::Impl {
   float *S{}; u16 *A{}, *B{}, *F{}, *U0{}, *U1{}, *H{}, *G{}, *O{}, *W{}, *M{}, *MH{}; float *G32{}, *AO{}, *qs{}, *hs{}, *y{}, *r{}, *wt{}, *scores{}, *probs{}, *qw{}, *logits{};
   u8 *qx{}, *h8{}, *qi{}; int *ids{}, *idx{}, *cnt{}, *gcount{}, *gstart{}, *glist{}, *gn{}; int4 *gblocks{};
   int *pid{}, *vid{}; float *host_logits{}; std::byte *staging{};
+  u16 *erows{}; u8 *euse{};   // image inputs of an Append, laid out as pid (pinned)
+  std::unique_ptr<VisionEncoder> vision;
   bool profile{std::getenv("NEMOCHONK_PROFILE") != nullptr}; std::map<std::string, std::pair<double, int>> times; std::chrono::steady_clock::time_point last;
 
   template <class T> T *Device(std::size_t n) { void *p{}; Check(hipMalloc(&p, n * sizeof(T)), "device memory"); device.push_back(p); bytes += n * sizeof(T); return static_cast<T *>(p); }
@@ -193,6 +196,8 @@ struct Engine::Impl {
     mtp_mix = LoadRead(f, l + "attention_norm.weight", ""); mtp_mix.out = A; mtp_shortcut = LoadRead(f, l + "shortcut_moe_pre_norm.weight", ""); mtp_shortcut.out = B;
     mtp_pre = LoadRead(f, l + "ffn_norm.weight", ""); mtp_pre.out = F; mtp_out = LoadRead(f, "mtp_norm.weight", ""); mtp_out.out = MH;
     embed = Upload<u16>(f.Bf16("tok_embeddings.weight", (std::size_t)VOCAB * D), (std::size_t)VOCAB * D);
+    if (const char *v = std::getenv("NEMOCHONK_VISION"); f.Has("vision_encoder.patch_conv.weight") && !(v && std::string_view(v) == "0"))
+      vision = std::make_unique<VisionEncoder>([&](const std::string &name, std::size_t n) { return f.Data(name, n); }, q);
     Check(hipHostFree(staging), "free"); std::erase(pinned, static_cast<void *>(staging)); staging = nullptr;
   }
   void Scratch() {
@@ -203,6 +208,7 @@ struct Engine::Impl {
     gcount = Device<int>(NE); gstart = Device<int>(NE); glist = Device<int>(places); gblocks = Device<int4>(NE + pairs / 16 + 1); gn = Device<int>(1);
     qi = Device<u8>(C * IH * ID); qw = Device<float>(C * IH); scores = Device<float>(sub * ctx); idx = Device<int>(sub * SEL); cnt = Device<int>(sub); probs = Device<float>(std::max(sub * SEL * QH, (std::size_t)MAXROWS * MAX_SPLITS * PART));
     logits = Device<float>((std::size_t)MAXROWS * VOCAB); host_logits = Pinned<float>((std::size_t)MAXROWS * VOCAB); pid = Pinned<int>(C + MAXROWS); vid = Pinned<int>(MAXROWS);
+    erows = Pinned<u16>((C + MAXROWS) * D); euse = Pinned<u8>(C + MAXROWS);
   }
 
   // ---- Forward ----
@@ -254,9 +260,9 @@ struct Engine::Impl {
     Mat<0, 0, 1>(m.w1, F, D, W, EH, false, T); Mat<0, 0, 0>(m.w2, W, EH, U1, D, false, T); Mark("shared experts");
   }
   // T tokens at p0: hidden states (after the final norm) to `hidden`.
-  void Run(Session &s, const int *tokens, int T, int p0, u16 *hidden) {
+  void Run(Session &s, const int *tokens, int T, int p0, u16 *hidden, const u16 *er = nullptr, const u8 *eu = nullptr) {
     const Read none{}; const Write keep{}; readout.out = hidden; last = std::chrono::steady_clock::now();
-    k_embed<<<T, 256, 0, q>>>(embed, tokens, S); Mark("embed"); Residual(nullptr, nullptr, keep, blocks[0].mix, blocks[0].shortcut, T);
+    k_embed<<<T, 256, 0, q>>>(embed, tokens, er, eu, S); Mark("embed"); Residual(nullptr, nullptr, keep, blocks[0].mix, blocks[0].shortcut, T);
     for (std::size_t i = 0; i < blocks.size(); ++i) {
       const Block &b = blocks[i]; const Read &a = i + 1 < blocks.size() ? blocks[i + 1].mix : readout, &c = i + 1 < blocks.size() ? blocks[i + 1].shortcut : none;
       if (b.gdp >= 0) RunGdp(gdp[b.gdp], s, b.gdp, T, p0); else RunMqa(mqa[b.mqa], s.kv[b.mqa], s.ik[b.mqa], s.is[b.mqa], T, p0);
@@ -268,9 +274,9 @@ struct Engine::Impl {
   }
   // The drafter on tokens at positions first..first + n - 1, h: the hidden state of position first - 1. Stores its keys; with `draft`
   // also gives the hidden states MH and writes the most likely next token.
-  void Drafter(Session &s, const int *tokens, int n, int first, const u16 *h, int *draft) {
+  void Drafter(Session &s, const int *tokens, int n, int first, const u16 *h, int *draft, const u16 *er = nullptr, const u8 *eu = nullptr) {
     const Mqa &a = mqa[NMQA]; const Read none{}; const Write set{{0, 0, 0}, {1, 0, 0}}, add{{1, 1, 1}, {1, 0, 0}}; u16 *kv = s.kv[NMQA] + 2 * HD; u8 *ik = s.ik[NMQA] + ID; float *is = s.is[NMQA] + 1; const int p0 = first - 1;
-    k_mtp_in<<<n, 256, 0, q>>>(embed, tokens, h, we, wh, M, EPS); Mat<0, 0, 0>(eagle, M, 2 * D, U0, D, false, n); k_residual<<<n, 256, 0, q>>>(S, U0, nullptr, set, mtp_mix, mtp_shortcut, EPS); Mark("draft in");
+    k_mtp_in<<<n, 256, 0, q>>>(embed, tokens, er, eu, h, we, wh, M, EPS); Mat<0, 0, 0>(eagle, M, 2 * D, U0, D, false, n); k_residual<<<n, 256, 0, q>>>(S, U0, nullptr, set, mtp_mix, mtp_shortcut, EPS); Mark("draft in");
     if (!draft) { Mat<0, 0, 0>(Rows(a.proj, PK, PIW - PK), A, D, G32 + PK, PN, true, n); StoreKeys(a, kv, ik, is, n, p0, false); Mark("draft keys"); return; }
     RunMqa(a, kv, ik, is, n, p0); Residual(U0, nullptr, add, mtp_pre, none, n); RunMoe(moe.back(), n); Residual(U0, U1, add, mtp_out, none, n);
     k_matvec4<<<VOCAB / 32, 256, 0, q>>>(MH + (i64)(n - 1) * D, head4, logits); k_argmax<<<1, 256, 0, q>>>(logits, draft); Mark("draft head");
@@ -294,7 +300,12 @@ Engine::~Engine() {
 int Engine::context() const { return impl_->ctx; }
 int Engine::chunk() const { return impl_->chunk; }
 int Engine::vocab() const { return VOCAB; }
-std::size_t Engine::weight_bytes() const { return impl_->weights; }
+std::size_t Engine::weight_bytes() const { return impl_->weights + (impl_->vision ? impl_->vision->weight_bytes() : 0); }
+bool Engine::vision() const { return impl_->vision != nullptr; }
+void Engine::EncodeImage(const VisionImage &image, std::vector<std::uint16_t> *rows) {
+  if (!impl_->vision) throw std::invalid_argument("nemochonk: the model was loaded without its vision encoder");
+  impl_->vision->Encode(image, rows);
+}
 std::size_t Engine::scratch_bytes() const { return impl_->bytes - impl_->weights; }
 
 namespace {
@@ -313,14 +324,20 @@ void Engine::Destroy(Session *s) {
 void Engine::Reset(Session *s) const { s->pos = s->hid_base = s->mtp_pos = 0; s->tail.clear(); s->drafted.clear(); }
 int Engine::Position(const Session *s) const { return s->pos; }
 
-void Engine::Append(Session *s, std::span<const std::int32_t> tokens, Logits *logits, const std::function<void(int, const float *)> &each) {
-  auto &m = *impl_; const int T = tokens.size(), P = s->pos;
+void Engine::Append(Session *s, std::span<const std::int32_t> tokens, Logits *logits, const std::function<void(int, const float *)> &each, const Inputs *inputs) {
+  auto &m = *impl_; const int T = tokens.size(), P = s->pos; const std::size_t tail = s->tail.size();
   if (T < 1 || T > m.chunk || P + T > m.ctx) throw std::invalid_argument("nemochonk: bad token count");
-  int *ids = m.pid + s->tail.size(); std::copy(s->tail.begin(), s->tail.end(), m.pid); std::copy(tokens.begin(), tokens.end(), ids);
-  if (!s->tail.empty()) m.Drafter(*s, m.pid, s->tail.size(), s->mtp_pos, m.HiddenAt(*s, s->mtp_pos - 1), nullptr);
+  int *ids = m.pid + tail; std::copy(s->tail.begin(), s->tail.end(), m.pid); std::copy(tokens.begin(), tokens.end(), ids);
+  const u16 *er = nullptr; const u8 *eu = nullptr;   // this Append's image inputs, at the tokens' offset in pid
+  if (inputs) {
+    er = m.erows + tail * D; eu = m.euse + tail; std::copy(inputs->use, inputs->use + T, m.euse + tail);
+    for (int t = 0; t < T; ++t) if (inputs->use[t]) std::copy(inputs->rows + (std::size_t)t * D, inputs->rows + (std::size_t)(t + 1) * D, m.erows + (tail + t) * D);
+  }
+  if (tail) m.Drafter(*s, m.pid, tail, s->mtp_pos, m.HiddenAt(*s, s->mtp_pos - 1), nullptr);
   if (P > 0) Check(hipMemcpyDtoDAsync(m.H, const_cast<u16 *>(m.HiddenAt(*s, P - 1)), D * 2, m.q), "copy");
-  m.Run(*s, ids, T, P, m.H + D);
-  const int first = std::max(P, 1), n = P + T - first; if (n > 0) m.Drafter(*s, ids + (first - P), n, first, m.H + (i64)(first - P) * D, nullptr);
+  m.Run(*s, ids, T, P, m.H + D, er, eu);
+  const int first = std::max(P, 1), n = P + T - first;
+  if (n > 0) m.Drafter(*s, ids + (first - P), n, first, m.H + (i64)(first - P) * D, nullptr, er ? er + (i64)(first - P) * D : nullptr, eu ? eu + (first - P) : nullptr);
   Check(hipMemcpyDtoDAsync(s->hid, m.H + (i64)T * D, D * 2, m.q), "copy");
   s->pos = s->mtp_pos = P + T; s->hid_base = P + T - 1; s->tail.clear();
   if (each) for (int i = 0; i < T; i += MAXROWS) { const int k = std::min(MAXROWS, T - i); m.Head(m.H + (i64)(i + 1) * D, k, nullptr); for (int j = 0; j < k; ++j) each(i + j, m.host_logits + (std::size_t)j * VOCAB); }

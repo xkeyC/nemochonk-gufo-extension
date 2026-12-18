@@ -6,15 +6,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <gufo/ext/adapter.hpp>
+#include <gufo/ext/crypto.hpp>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/transfer_pool.hpp>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,6 +28,7 @@
 
 #include "engine.hpp"
 #include "text.hpp"
+#include "vision.hpp"
 #include "../third_party/inkling2/json.hpp"
 
 namespace gufo::models::nemochonk {
@@ -64,6 +68,31 @@ bool Covered(Coverage ranges, std::size_t end) {
   }
   return frontier == end;
 }
+
+// ---- Images ----
+// One decoded and preprocessed image, shared by every prompt that shows it; its embeddings are computed on first use.
+struct ImageEntry {
+  VisionImage image;
+  std::mutex mutex;
+  std::vector<std::uint16_t> rows;   // image.embeddings() x Engine::kDim bf16, once encoded
+  bool encoded{false};
+};
+// The images of a prompt and where their spans start. The cache identity of a prefix lists the images it holds, so a cached
+// state is reused only for the same images at the same places.
+struct ImageContext final : ext::TextPromptContext {
+  struct Placed { std::size_t offset; std::shared_ptr<ImageEntry> entry; };
+  std::vector<Placed> images;
+  void Seal() {
+    std::vector<std::uint8_t> id;
+    const auto put = [&](std::uint64_t v) { for (int b = 0; b < 8; ++b) id.push_back(static_cast<std::uint8_t>(v >> (8 * b))); };
+    for (const auto &p : images) {
+      cache_prefixes.push_back({p.offset, id});   // a prefix that ends before this image holds only the ones before it
+      put(p.offset); put(static_cast<std::uint64_t>(p.entry->image.rows)); put(static_cast<std::uint64_t>(p.entry->image.cols));
+      id.insert(id.end(), p.entry->image.sha256.begin(), p.entry->image.sha256.end());
+    }
+    cache_identity = std::move(id);
+  }
+};
 
 class Adapter;
 
@@ -131,6 +160,7 @@ public:
   std::vector<std::shared_ptr<Job>> jobs;
   std::vector<cache::ComponentPosition> expected;
   std::vector<Coverage> coverage;
+  std::shared_ptr<const ImageContext> images;   // the bound request's, if it has any
 };
 
 class Adapter final : public cache::Adapter {
@@ -490,7 +520,7 @@ public:
     return {.model_id = std::string(kModelId),
             .state_abi = std::string(kStateAbi),
             .max_context = Context(),
-            .capabilities = ext::TextRunnerCapabilities{.incremental_prefill = true, .final_token_advance_required = false, .incremental_text_is_exact = true,
+            .capabilities = ext::TextRunnerCapabilities{.supports_vision = engine_->vision(), .incremental_prefill = true, .final_token_advance_required = false, .incremental_text_is_exact = true,
                                                         .multi_token_decode = drafts_ > 0, .prefix_reuse = true},
             .sampling_defaults = SamplingDefaults(),
             .scheduling = {.pass_tokens = static_cast<std::size_t>(engine_->chunk()), .max_layer_groups = 1u, .max_yield_decode_width = 1u}};
@@ -522,8 +552,19 @@ public:
   std::optional<std::vector<ext::TextRunnerToken>> RenderAndTokenize(const ext::ChatRequest& request) const override { return Convert(RenderChat(*tokenizer_, request)); }
   std::optional<std::string> RenderPrompt(const ext::ChatRequest& request) const override {
     std::string text;
-    for (const auto id : RenderChat(*tokenizer_, request)) text += tokenizer_->Piece(id);
+    for (const auto id : Render(request, nullptr)) text += tokenizer_->Piece(id);
     return text;
+  }
+  std::optional<ext::TextPreparedPrompt> PreparePrompt(const ext::ChatRequest& request) const override {
+    std::shared_ptr<ImageContext> context;
+    auto tokens = Render(request, &context);
+    return ext::TextPreparedPrompt{Convert(tokens), context};
+  }
+  std::optional<std::size_t> CountPromptTokens(const ext::ChatRequest& request) const override { return Render(request, nullptr).size(); }
+  void SetPromptContext(ext::TextRunnerState& state, std::shared_ptr<const ext::TextPromptContext> context) const override {
+    auto images = std::dynamic_pointer_cast<const ImageContext>(context);
+    if (context && !images) throw std::invalid_argument("model does not support this prompt context");
+    SlotOf(state).images = std::move(images);
   }
   std::string Decode(std::span<const ext::TextRunnerToken> tokens) const override {
     std::string text;
@@ -539,7 +580,11 @@ public:
     if (offset + n > Context()) throw std::invalid_argument("NemoChonk prompt exceeds the context");
     std::vector<std::int32_t> tokens(n);
     std::ranges::transform(prompt.subspan(offset, n), tokens.begin(), [this](auto t) { return Id(t); });
-    Evaluate(slot, tokens);
+    Engine::Inputs inputs{};
+    std::vector<std::uint16_t> rows;
+    std::vector<std::uint8_t> use;
+    const bool image_rows = slot.images && ImageInputs(*slot.images, tokens, offset, rows, use, &inputs);
+    Evaluate(slot, tokens, image_rows ? &inputs : nullptr);
     return {.consumed_tokens = n, .decode_ready = slot.position == prompt.size()};
   }
   ext::TextDecodeSelection SelectNext(ext::TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -645,12 +690,91 @@ private:
     if (!tokenizer_->IsSpecial(id) || id == kThink || id == kThinkEnd) return std::string(tokenizer_->Piece(id));
     return std::string(id == kCalls ? kCallOpen : id == kArgs ? kCallArgs : std::string_view{});
   }
-  void Evaluate(Slot& slot, std::span<const std::int32_t> tokens) const {
+  // The request's tokens, its images decoded and preprocessed (through the cache of recent images), and the context that
+  // places them; `context` null renders without preprocessing (counting and showing a prompt only needs each image's size).
+  std::vector<std::int32_t> Render(const ext::ChatRequest& request, std::shared_ptr<ImageContext>* context) const {
+    std::vector<std::shared_ptr<ImageEntry>> entries;
+    ImageLayout layout;
+    for (const auto& message : request.messages)
+      for (const auto& image : message.images) {
+        if (!engine_->vision()) throw std::invalid_argument("model does not support image input");
+        if (!image.bytes) throw std::invalid_argument("NemoChonk: an image without data");
+        auto entry = Image(*image.bytes);
+        layout.grids.push_back({entry->image.rows, entry->image.cols});
+        entries.push_back(std::move(entry));
+      }
+    if (entries.empty()) return RenderChat(*tokenizer_, request);
+    auto tokens = RenderChat(*tokenizer_, request, &layout);
+    if (context) {
+      auto c = std::make_shared<ImageContext>();
+      for (std::size_t i = 0; i < entries.size(); ++i) c->images.push_back({layout.offsets[i], entries[i]});
+      c->Seal();
+      *context = std::move(c);
+    }
+    return tokens;
+  }
+  // The preprocessed image of these bytes, from the cache of the last kImageCache ones (chat clients resend every image of
+  // the conversation on each turn).
+  static constexpr std::size_t kImageCache = 32;
+  std::shared_ptr<ImageEntry> Image(const std::vector<std::uint8_t>& bytes) const {
+    const std::string key = crypto::Sha256Hex(bytes);
+    {
+      const std::lock_guard lock(images_mutex_);
+      for (auto it = recent_.begin(); it != recent_.end(); ++it)
+        if (it->first == key) { recent_.splice(recent_.begin(), recent_, it); return it->second; }
+    }
+    auto entry = std::make_shared<ImageEntry>();
+    entry->image = PreprocessImage(bytes);
+    const std::lock_guard lock(images_mutex_);
+    recent_.emplace_front(key, entry);
+    if (recent_.size() > kImageCache) recent_.pop_back();
+    return entry;
+  }
+  // Fills `inputs` for the image tokens among `tokens` (at `offset` in the prompt), encoding images on first use. False if the
+  // tokens hold no image token.
+  bool ImageInputs(const ImageContext& context, std::span<const std::int32_t> tokens, std::size_t offset, std::vector<std::uint16_t>& input_rows,
+                   std::vector<std::uint8_t>& input_use, Engine::Inputs* inputs) const {
+    const std::size_t end = offset + tokens.size(); bool any = false;
+    for (const auto& placed : context.images) {
+      const auto& img = placed.entry->image; const std::size_t first = placed.offset, last = first + img.tokens();
+      if (last <= offset || first >= end) continue;
+      if (!any) { input_rows.assign(tokens.size() * Engine::kDim, 0); input_use.assign(tokens.size(), 0); any = true; }
+      {
+        const std::lock_guard lock(placed.entry->mutex);
+        if (!placed.entry->encoded) {
+          const std::lock_guard engine_lock(mutex_);
+          engine_->EncodeImage(img, &placed.entry->rows);
+          placed.entry->encoded = true;
+          if (const char* dir = std::getenv("NEMOCHONK_VISION_DUMP")) Dump(dir, img, placed.entry->rows);
+        }
+      }
+      for (std::size_t p = std::max(first, offset); p < std::min(last, end); ++p) {
+        const std::size_t j = p - first, r = j / (img.cols + 1), c = j % (img.cols + 1), t = p - offset;
+        if (c >= static_cast<std::size_t>(img.cols) || tokens[t] != kImg) continue;
+        const auto* row = placed.entry->rows.data() + (r * img.cols + c) * Engine::kDim;
+        std::copy(row, row + Engine::kDim, input_rows.data() + t * Engine::kDim); input_use[t] = 1;
+      }
+    }
+    if (any) *inputs = {input_rows.data(), input_use.data()};
+    return any;
+  }
+
+  // For checking the encoder against a reference: <sha256>.json (the grid), .pixels (3 x H x W fp32) and .rows (bf16 embeddings).
+  static void Dump(const std::filesystem::path& dir, const VisionImage& img, const std::vector<std::uint16_t>& rows) {
+    std::string name;
+    for (const auto b : img.sha256) { static constexpr char kHex[] = "0123456789abcdef"; name += kHex[b >> 4]; name += kHex[b & 15]; }
+    std::ofstream(dir / (name + ".json")) << "{\"rows\": " << img.rows << ", \"cols\": " << img.cols << "}\n";
+    std::ofstream(dir / (name + ".pixels"), std::ios::binary).write(reinterpret_cast<const char*>(img.pixels.data()), static_cast<std::streamsize>(img.pixels.size() * 4));
+    std::ofstream(dir / (name + ".rows"), std::ios::binary).write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * 2));
+    Log("dumped image " + name);
+  }
+
+  void Evaluate(Slot& slot, std::span<const std::int32_t> tokens, const Engine::Inputs* inputs = nullptr) const {
     const std::lock_guard lock(mutex_);
     slot.BeforeWrite(slot.position, slot.position + tokens.size());
     slot.pending_token.reset();
     try {
-      engine_->Append(slot.session, tokens, &slot.logits);
+      engine_->Append(slot.session, tokens, &slot.logits, {}, inputs);
     } catch (...) {   // the state may be half written
       slot.logits.clear();
       slot.failed = true;
@@ -666,6 +790,8 @@ private:
   cache::Identity identity_;
   mutable std::mutex mutex_;
   mutable Engine::Logits rows_;
+  mutable std::mutex images_mutex_;
+  mutable std::list<std::pair<std::string, std::shared_ptr<ImageEntry>>> recent_;
 };
 
 }  // namespace

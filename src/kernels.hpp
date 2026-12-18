@@ -201,9 +201,11 @@ template <int ACT> KERNEL(256) k_gemm(const u8 *x, const float *xs, Lin m, void 
 }
 
 // ---- Residual streams: S[t] is 3 x D fp32. ----
-KERNEL(256) k_embed(const u16 *table, const int *ids, float *S) {
-  const i64 id = ids[blockIdx.x];
-  UNROLL for (int c = threadIdx.x * 4; c < D; c += 1024) { const f4 v = bf4(table + id * D + c); UNROLL for (int k = 0; k < 3; k++) *(f4 *)(S + ((i64)blockIdx.x * 3 + k) * D + c) = v; }
+// A token whose `use` byte is set takes its row of `rows` (an image embedding) in place of its token embedding.
+DEV const u16 *embedding(const u16 *table, const int *ids, const u16 *rows, const u8 *use, i64 t) { return rows && use[t] ? rows + t * D : table + (i64)ids[t] * D; }
+KERNEL(256) k_embed(const u16 *table, const int *ids, const u16 *rows, const u8 *use, float *S) {
+  const u16 *e = embedding(table, ids, rows, use, blockIdx.x);
+  UNROLL for (int c = threadIdx.x * 4; c < D; c += 1024) { const f4 v = bf4(e + c); UNROLL for (int k = 0; k < 3; k++) *(f4 *)(S + ((i64)blockIdx.x * 3 + k) * D + c) = v; }
 }
 // Writes the update u0 + u1 to the streams (x = x * keep + u * gain), then reads up to two norms of their mixes.
 // Zero by default: a block whose next layer has no MoE never sets its shortcut, and a garbage Read there made k_residual read
@@ -226,8 +228,8 @@ KERNEL(256) k_residual(float *S, const u16 *u0, const u16 *u1, Write wr, Read a,
   UNROLL for (int i = 0; i < 3; i++) { const int c = threadIdx.x * 4 + i * 1024; if (a.out) put_bf4(a.out + t * D + c, ma[i] * sa * bf4(a.w + c)); if (b.out) put_bf4(b.out + t * D + c, mb[i] * sbb * bf4(b.w + c)); }
 }
 // The drafter's input: normed token embedding, then the normed hidden state of the token before.
-KERNEL(256) k_mtp_in(const u16 *table, const int *ids, const u16 *h, const u16 *we, const u16 *wh, u16 *out, float eps) {
-  __shared__ float red[8][2]; const i64 t = blockIdx.x; const u16 *e = table + (i64)ids[t] * D, *g = h + t * D; f4 a[3], b[3]; float sa = 0.f, sbb = 0.f;
+KERNEL(256) k_mtp_in(const u16 *table, const int *ids, const u16 *rows, const u8 *use, const u16 *h, const u16 *we, const u16 *wh, u16 *out, float eps) {
+  __shared__ float red[8][2]; const i64 t = blockIdx.x; const u16 *e = embedding(table, ids, rows, use, t), *g = h + t * D; f4 a[3], b[3]; float sa = 0.f, sbb = 0.f;
   UNROLL for (int i = 0; i < 3; i++) { const int c = threadIdx.x * 4 + i * 1024; a[i] = bf4(e + c); b[i] = bf4(g + c); sa += dot4(a[i], a[i]); sbb += dot4(b[i], b[i]); }
   sa = wave_sum(sa); sbb = wave_sum(sbb); if ((threadIdx.x & 31) == 0) { red[threadIdx.x >> 5][0] = sa; red[threadIdx.x >> 5][1] = sbb; } __syncthreads();
   sa = sbb = 0.f; UNROLL for (int i = 0; i < 8; i++) { sa += red[i][0]; sbb += red[i][1]; } sa = rsqrtf(sa / D + eps); sbb = rsqrtf(sbb / D + eps);

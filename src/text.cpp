@@ -76,12 +76,39 @@ std::vector<std::int32_t> Tokenizer::EncodeRaw(std::string_view text) const {
   return out;
 }
 
-std::vector<std::int32_t> RenderChat(const Tokenizer &tok, const ext::ChatRequest &request) {
-  std::vector<std::int32_t> out{kBos}; const auto &m = request.messages; std::size_t i = 0;
+std::vector<std::int32_t> RenderChat(const Tokenizer &tok, const ext::ChatRequest &request, ImageLayout *images) {
+  std::vector<std::int32_t> out{kBos}; const auto &m = request.messages; std::size_t i = 0, next_image = 0;
   const auto text = [&](std::string_view s) { tok.Encode(s, &out); }; const auto block = [&](Token open, std::string_view s, Token close) { out.push_back(open); text(s); out.push_back(close); };
+  // A run of user messages (or one tool message) with its images where their content offsets put them, as mistral_common
+  // encodes chunks: text between images is encoded on its own, and an image is rows of [IMG] tokens, each row ended by
+  // [IMG_BREAK] and the last by [IMG_END]. Without images this is the joined text, encoded as one string.
+  const auto with_images = [&](Token open, std::size_t from, std::size_t to, Token close) {
+    struct Item { std::string text; bool image{false}; };
+    std::vector<Item> items; const auto add = [&](std::string_view t) { if (items.empty() || items.back().image) items.push_back({}); items.back().text += t; };
+    for (std::size_t k = from; k < to; ++k) {
+      if (k > from) add("\n\n");
+      const auto &x = m[k]; std::size_t at = 0;
+      for (const auto &img : x.images) {
+        const std::size_t off = std::min(img.offset, x.content.size());
+        if (off < at) throw std::invalid_argument("NemoChonk: image offsets out of order");
+        add(std::string_view(x.content).substr(at, off - at)); at = off; items.push_back({{}, true});
+      }
+      add(std::string_view(x.content).substr(at));
+    }
+    out.push_back(open);
+    for (const auto &it : items) {
+      if (!it.image) { text(it.text); continue; }
+      if (!images) throw std::invalid_argument("model does not support image input");
+      if (next_image >= images->grids.size()) throw std::logic_error("NemoChonk: more images than grids");
+      const auto [rows, cols] = images->grids[next_image++]; images->offsets.push_back(out.size());
+      for (int r = 0; r < rows; ++r) { out.insert(out.end(), cols, kImg); out.push_back(r + 1 < rows ? kImgBreak : kImgEnd); }
+    }
+    out.push_back(close);
+  };
   const auto system = [](const ext::ChatMessage &x) { return x.role == ext::ChatRole::kSystem || x.role == ext::ChatRole::kDeveloper; };
   // Consecutive messages of one role are one message.
   const auto joined = [&](auto same) { std::string s = m[i++].content; while (i < m.size() && same(m[i])) s += "\n\n" + m[i++].content; return s; };
+  for (const auto &x : m) if (system(x) && !x.images.empty()) throw std::invalid_argument("NemoChonk takes images only in user and tool messages");
   if (i < m.size() && system(m[i])) block(kSystem, joined(system), kSystemEnd);
   if (!request.tools.empty() && request.tool_choice != ext::ChatRequest::ToolChoice::kNone) {
     auto list = json::Value::Array();
@@ -99,8 +126,9 @@ std::vector<std::int32_t> RenderChat(const Tokenizer &tok, const ext::ChatReques
   block(kSettings, std::string("{\"reasoning_effort\": \"") + effort + "\"}", kSettingsEnd);
   while (i < m.size()) {
     const auto &x = m[i];
-    if (x.role == ext::ChatRole::kUser) { block(kInst, joined([](const auto &y) { return y.role == ext::ChatRole::kUser; }), kInstEnd); continue; }
-    if (x.role == ext::ChatRole::kTool) { block(kResults, x.content, kResultsEnd); ++i; continue; }
+    if (x.role == ext::ChatRole::kUser) { std::size_t j = i; while (j < m.size() && m[j].role == ext::ChatRole::kUser) ++j; with_images(kInst, i, j, kInstEnd); i = j; continue; }
+    if (x.role == ext::ChatRole::kTool) { with_images(kResults, i, i + 1, kResultsEnd); ++i; continue; }
+    if (!x.images.empty()) throw std::invalid_argument("NemoChonk takes images only in user and tool messages");
     if (system(x)) throw std::invalid_argument("NemoChonk takes system messages only at the start of a conversation");
     if (!x.thought.empty()) block(kThink, x.thought, kThinkEnd);
     text(x.content);
@@ -111,6 +139,7 @@ std::vector<std::int32_t> RenderChat(const Tokenizer &tok, const ext::ChatReques
     }
     out.push_back(kEos); ++i;
   }
+  if (images && next_image != images->grids.size()) throw std::logic_error("NemoChonk: fewer images than grids");
   return out;
 }
 

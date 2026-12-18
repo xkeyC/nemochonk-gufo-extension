@@ -9,6 +9,7 @@ gufo_extension_target(
     src/provider.cpp
     src/runner.cpp
     src/text.cpp
+    src/vision_pre.cpp
     third_party/inkling2/json.cpp
     third_party/inkling2/pretokenizer.cpp
     third_party/inkling2/unicode.cpp
@@ -16,5 +17,6 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_nemochonk gufo_ext_runtime gufo_ext_core gufo_ext_cache gufo_ext_hip
 )
 if(TARGET gufo_nemochonk_text)
-  gufo_extension_hip_sources(gufo_nemochonk_text SOURCES src/engine.hip)
+  gufo_extension_hip_sources(gufo_nemochonk_text SOURCES src/engine.hip src/vision.hip)
+  target_link_libraries(gufo_nemochonk_text PRIVATE roc::hipblas)
 endif()
