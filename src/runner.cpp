@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <gufo/ext/adapter.hpp>
 #include <gufo/ext/crypto.hpp>
@@ -23,6 +24,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -497,6 +499,10 @@ class Runner final : public ext::HipTextModelRunner {
 public:
   Runner(std::unique_ptr<Tokenizer> tokenizer, std::unique_ptr<Engine> engine, std::size_t sessions, int drafts, const std::string& fingerprint)
       : tokenizer_(std::move(tokenizer)), engine_(std::move(engine)), sessions_(sessions), drafts_(drafts) {
+    // Sessions one batched step verifies together: the engine's rows bound them (each session's tail of accepted drafts and its
+    // new drafts are at most 1 + drafts_ rows). NEMOCHONK_BATCH=0 turns batching off.
+    const char* batch = std::getenv("NEMOCHONK_BATCH");
+    batch_width_ = drafts_ > 0 && !(batch && std::string_view(batch) == "0") ? std::min<std::size_t>(kMaxBatch, kBatchRows / (1 + drafts_)) : 1;
     const std::string id = "schema=gufo-text-continuation-v2\nmodel_kind=nemochonk\n" +
                            (fingerprint.empty() ? "model_instance=" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) : "artifact_id=" + fingerprint) +
                            "\nstate_abi=" + std::string(kStateAbi) + "\nvision_abi=" + std::string(kVisionAbi) + "\ncontext_tokens=" + std::to_string(engine_->context()) + "\n";
@@ -522,7 +528,8 @@ public:
             .state_abi = std::string(kStateAbi),
             .max_context = Context(),
             .capabilities = ext::TextRunnerCapabilities{.supports_vision = engine_->vision(), .incremental_prefill = true, .final_token_advance_required = false, .incremental_text_is_exact = true,
-                                                        .multi_token_decode = drafts_ > 0, .prefix_reuse = true},
+                                                        .multi_token_decode = drafts_ > 0, .batched_multi_token_decode = batch_width_ > 1,
+                                                        .batched_multi_token_decode_max_width = batch_width_, .prefix_reuse = true},
             .sampling_defaults = SamplingDefaults(),
             .scheduling = {.pass_tokens = static_cast<std::size_t>(engine_->chunk()), .max_layer_groups = 1u, .max_yield_decode_width = 1u}};
   }
@@ -539,7 +546,11 @@ public:
             .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),
             .requires_device_runtime_lock = true};
   }
-  std::vector<ext::TextExecutionPlan> SupportedPlans() const override { return {{.kind = ext::TextExecutionPlanKind::kSerial, .physical_width = 1}}; }
+  std::vector<ext::TextExecutionPlan> SupportedPlans() const override {
+    std::vector<ext::TextExecutionPlan> plans{{.kind = ext::TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= batch_width_; ++width) plans.push_back({.kind = ext::TextExecutionPlanKind::kBatched, .physical_width = width});
+    return plans;
+  }
 
   // ---- Text ----
   std::shared_ptr<const sampling::ConstraintVocabulary> BuildConstraintVocabulary() const override {
@@ -609,78 +620,180 @@ public:
   // the drafts. The last sample is left for the next step to evaluate.
   ext::TextDecodeStep DecodeStep(ext::TextRunnerState& state, std::size_t max_tokens, sampling::SamplerState& sampler) const override {
     if (!drafts_) return ext::TextModelRunner::DecodeStep(state, max_tokens, sampler);
-    ext::TextDecodeStep step, full;   // full: the context has no room left
-    full.stop = true;
-    if (max_tokens == 0) return step;
-    auto& slot = SlotOf(state);
-    const std::size_t vocab = tokenizer_->size();
-    // The host accepts the emitted tokens into `sampler` after the step: sample from a copy and give only its RNG state back.
-    sampling::SamplerState local = sampler;
-    struct RngBack {
-      sampling::SamplerState &to, &from;
-      ~RngBack() { to.SetRngState(from.rng_state()); }
-    } rng_back{sampler, local};
-    // Samples and emits the token after a row of logits; false when nothing may follow it in this step.
-    std::int32_t token = 0;
-    const auto emit = [&](const float* logits) {
-      const std::span<const float> row(logits, vocab);
-      token = static_cast<std::int32_t>(local.Sample(row));
-      auto lp = sampling::CollectLogprobs(row, static_cast<ext::TextRunnerToken>(token), sampler.config().logprobs);
-      if (state.stop_at_eos() && token == kEos) {
-        step.stop = true;
-        step.terminal_logprobs = std::move(lp);
-        return false;
-      }
-      step.selections.push_back({.stop = false, .token = static_cast<ext::TextRunnerToken>(token), .piece = Piece(token), .logprobs = std::move(lp)});
-      local.Accept(static_cast<sampling::TokenId>(token));
-      return step.selections.size() < max_tokens;
-    };
-    if (!slot.pending_token) {
-      if (slot.position >= Context()) return full;
-      if (slot.logits.empty()) throw std::logic_error("NemoChonk selection without logits");
-      const bool more = emit(slot.logits.data());
-      if (!step.stop) slot.pending_token = token;
-      if (!more) return step;
-    }
-    const std::int32_t pending = *slot.pending_token;
-    const std::size_t room = Context() - slot.position;   // tokens that still fit
-    if (room == 0) return full;
-    const int n = static_cast<int>(std::min({static_cast<std::size_t>(drafts_), room - 1, max_tokens - step.selections.size()}));
-    if (n == 0) {
-      Evaluate(slot, {&pending, 1});
-      (void)emit(slot.logits.data());
-      if (!step.stop) slot.pending_token = token;
-      return step;
-    }
+    if (max_tokens == 0) return {};
+    Member m(state, sampler, max_tokens);
+    Begin(m);
+    if (!m.drafts) return std::move(m.step);
     const std::lock_guard lock(mutex_);
-    slot.BeforeWrite(slot.position, slot.position + 1 + n);
-    std::vector<std::int32_t> drafts;
+    Claim(m);
     try {
-      drafts = engine_->Verify(slot.session, pending, n, &rows_);
+      m.drafted = engine_->Verify(m.slot.session, m.pending, m.drafts, &rows_);
     } catch (...) {
-      slot.logits.clear();
-      slot.failed = true;
+      Fail(m.slot);
       throw;
     }
-    ++step.draft_rounds;
-    step.draft_tokens += n;
+    Finish(m, rows_.data());
+    return std::move(m.step);
+  }
+  // As DecodeStep for each request, with one pass of the drafter and of the model for up to batch_width_ requests' drafts.
+  std::vector<ext::TextDecodeStep> DecodeBatch(std::span<const ext::TextRunnerDecode> decodes) const override {
+    if (batch_width_ < 2 || decodes.size() < 2) return ext::TextModelRunner::DecodeBatch(decodes);
+    std::deque<Member> members;   // not moved: each gives its sampler its RNG state back when destroyed
+    std::vector<Member*> verify;
+    for (const auto& d : decodes) {
+      Member& m = members.emplace_back(d.state.get(), d.sampler.get(), d.max_tokens);
+      if (d.max_tokens == 0) continue;
+      try {
+        Begin(m);
+        if (m.drafts) verify.push_back(&m);
+      } catch (...) {
+        m.step = {};
+        m.step.failure = std::current_exception();
+      }
+    }
+    if (!verify.empty()) {
+      const std::lock_guard lock(mutex_);
+      std::vector<Member*> ready;
+      for (Member* m : verify) {
+        try {
+          Claim(*m);
+          ready.push_back(m);
+        } catch (...) {
+          m->step.failure = std::current_exception();
+        }
+      }
+      for (std::size_t first = 0; first < ready.size(); first += batch_width_)
+        VerifyGroup(std::span(ready).subspan(first, std::min(batch_width_, ready.size() - first)));
+    }
+    std::vector<ext::TextDecodeStep> steps;
+    steps.reserve(members.size());
+    for (Member& m : members) steps.push_back(std::move(m.step));
+    return steps;
+  }
+
+private:
+  // One request's decode step: it samples from a copy of its sampler (the host accepts the emitted tokens into the sampler after the
+  // step) and gives only the copy's RNG state back.
+  struct Member {
+    Member(ext::TextRunnerState& s, sampling::SamplerState& sm, std::size_t max) : state(s), slot(SlotOf(s)), sampler(sm), local(sm), max_tokens(max) {}
+    ~Member() { sampler.SetRngState(local.rng_state()); }
+    Member(const Member&) = delete;
+    ext::TextRunnerState& state;
+    Slot& slot;
+    sampling::SamplerState& sampler;
+    sampling::SamplerState local;
+    std::size_t max_tokens;
+    ext::TextDecodeStep step;
+    std::int32_t token{0}, pending{0};   // the last sample; the token the drafts follow
+    int drafts{0};                        // to verify; none when the step ended before the model's pass
+    std::vector<std::int32_t> drafted;
+  };
+  // Samples and emits the token after a row of logits; false when nothing may follow it in this step.
+  bool Emit(Member& m, const float* logits) const {
+    const std::span<const float> row(logits, tokenizer_->size());
+    m.token = static_cast<std::int32_t>(m.local.Sample(row));
+    auto lp = sampling::CollectLogprobs(row, static_cast<ext::TextRunnerToken>(m.token), m.sampler.config().logprobs);
+    if (m.state.stop_at_eos() && m.token == kEos) {
+      m.step.stop = true;
+      m.step.terminal_logprobs = std::move(lp);
+      return false;
+    }
+    m.step.selections.push_back({.stop = false, .token = static_cast<ext::TextRunnerToken>(m.token), .piece = Piece(m.token), .logprobs = std::move(lp)});
+    m.local.Accept(static_cast<sampling::TokenId>(m.token));
+    return m.step.selections.size() < m.max_tokens;
+  }
+  // Up to the model's pass: emits the sample after the last pass if it is not out yet, and sets the drafts to verify (none when the
+  // step is over: a stop, the token limit, or the context's end, whose last token is evaluated alone).
+  void Begin(Member& m) const {
+    auto& slot = m.slot;
+    const auto full = [&] { m.step = {}; m.step.stop = true; };   // the context has no room left
+    if (!slot.pending_token) {
+      if (slot.position >= Context()) return full();
+      if (slot.logits.empty()) throw std::logic_error("NemoChonk selection without logits");
+      const bool more = Emit(m, slot.logits.data());
+      if (!m.step.stop) slot.pending_token = m.token;
+      if (!more) return;
+    }
+    m.pending = *slot.pending_token;
+    const std::size_t room = Context() - slot.position;   // tokens that still fit
+    if (room == 0) return full();
+    const int n = static_cast<int>(std::min({static_cast<std::size_t>(drafts_), room - 1, m.max_tokens - m.step.selections.size()}));
+    if (n == 0) {
+      Evaluate(slot, {&m.pending, 1});
+      (void)Emit(m, slot.logits.data());
+      if (!m.step.stop) slot.pending_token = m.token;
+      return;
+    }
+    m.drafts = n;
+  }
+  void Claim(Member& m) const { m.slot.BeforeWrite(m.slot.position, m.slot.position + 1 + m.drafts); }
+  static void Fail(Slot& slot) {   // the state may be half written
+    slot.logits.clear();
+    slot.failed = true;
+  }
+  // After the model's pass: emits a sample per row while the samples equal the drafts. `rows`: the member's 1 + drafts rows.
+  void Finish(Member& m, const float* rows) const {
+    auto& slot = m.slot;
+    const std::size_t vocab = tokenizer_->size();
+    ++m.step.draft_rounds;
+    m.step.draft_tokens += m.drafts;
     int k = 0;
     slot.pending_token.reset();
     while (true) {
-      const bool more = emit(rows_.data() + k * vocab);
-      if (step.stop) break;
-      if (k == n || token != drafts[k]) { slot.pending_token = token; break; }
+      const bool more = Emit(m, rows + k * vocab);
+      if (m.step.stop) break;
+      if (k == m.drafts || m.token != m.drafted[k]) { slot.pending_token = m.token; break; }
       ++k;   // the draft was right, and so is its row
-      ++step.draft_accepted_tokens;
+      ++m.step.draft_accepted_tokens;
       if (!more) break;
     }
     engine_->Commit(slot.session, k);
     slot.position += 1 + k;
-    slot.logits.assign(rows_.data() + k * vocab, rows_.data() + (k + 1) * vocab);
-    return step;
+    slot.logits.assign(rows + k * vocab, rows + (k + 1) * vocab);
+  }
+  // One batched pass for `group` (claimed, under mutex_), then each member's samples, on threads of their own.
+  void VerifyGroup(std::span<Member* const> group) const {
+    if (group.size() == 1) {
+      Member& m = *group[0];
+      try {
+        m.drafted = engine_->Verify(m.slot.session, m.pending, m.drafts, &rows_);
+      } catch (...) {
+        Fail(m.slot);
+        m.step.failure = std::current_exception();
+        return;
+      }
+      try { Finish(m, rows_.data()); } catch (...) { m.step.failure = std::current_exception(); }
+      return;
+    }
+    std::vector<Engine::Verification> v;
+    std::vector<std::size_t> first;   // each member's first row
+    std::size_t rows = 0;
+    for (Member* m : group) {
+      v.push_back({m->slot.session, m->pending, m->drafts, &m->drafted});
+      first.push_back(rows);
+      rows += 1 + m->drafts;
+    }
+    try {
+      engine_->VerifyBatch(v, &batch_rows_);
+    } catch (...) {
+      for (Member* m : group) {
+        Fail(m->slot);
+        m->step.failure = std::current_exception();
+      }
+      return;
+    }
+    const std::size_t vocab = tokenizer_->size();
+    const auto finish = [&](std::size_t j) {
+      Member& m = *group[j];
+      try { Finish(m, batch_rows_.data() + first[j] * vocab); } catch (...) { m.step.failure = std::current_exception(); }
+      m.step.execution_plan = {.kind = ext::TextExecutionPlanKind::kBatched, .physical_width = group.size()};
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t j = 1; j < group.size(); ++j) threads.emplace_back(finish, j);
+    finish(0);
+    for (auto& t : threads) t.join();
   }
 
-private:
   std::uint32_t Context() const { return static_cast<std::uint32_t>(engine_->context()); }
   static std::vector<ext::TextRunnerToken> Convert(const std::vector<std::int32_t>& ids) { return {ids.begin(), ids.end()}; }
   std::int32_t Id(ext::TextRunnerToken token) const {
@@ -790,9 +903,10 @@ private:
   std::unique_ptr<Engine> engine_;
   std::size_t sessions_;
   int drafts_;
+  std::size_t batch_width_{1};
   cache::Identity identity_;
   mutable std::mutex mutex_;
-  mutable Engine::Logits rows_;
+  mutable Engine::Logits rows_, batch_rows_;
   mutable std::mutex images_mutex_;
   mutable std::list<std::pair<std::string, std::shared_ptr<ImageEntry>>> recent_;
 };

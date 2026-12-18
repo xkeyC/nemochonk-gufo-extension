@@ -17,6 +17,8 @@ constexpr int D = 3072, VOCAB = 262144;
 // Gated DeltaProduct: heads, key and value width, Householder updates; convolved channels (q, k, v), then gate, decay and beta rows.
 constexpr int GH = 24, KD = 128, VD = 64, HP = 3, QKV = GH * (KD * (1 + HP) + VD * HP), GOUT = GH * VD, GIN = QKV + GOUT + GH * (1 + HP);
 constexpr int SLOTS = 5, RING = 8, MAXROWS = 4;   // the state after p tokens is in slot p % SLOTS, the input of position p in row p % RING
+// Batched decode: up to BATCH sessions a pass, BROWS rows in all (each session's rows are at most MAXROWS).
+constexpr int BATCH = 4, BROWS = 12;
 // Sparse MQA: heads, head width, indexer heads and width, selected keys; rows of its fused projection.
 constexpr int QH = 16, HD = 256, IH = 4, ID = 128, SEL = 2048;
 constexpr int PK = QH * HD, PV = PK + HD, PIK = PV + HD, PIW = PIK + ID, PIQ = PIW + 32, PN = PIQ + IH * ID;
@@ -107,26 +109,31 @@ KERNEL(256) k_requant4(Lin m, u8 *w, u16 *sc, int stride) {   // grid (rows, K /
   const int odd = __shfl_down(x, 1); if (!(lane & 1)) w[(i64)row * stride + c / 2] = (u8)((x & 15) | (odd & 15) << 4);
   if (lane == 0) sc[at] = s;
 }
-// out = W x for one bf16 token, as k_matvec<1, 0, 0, 0> with out32.
-KERNEL(256) k_matvec4(const u16 *x, Lin m, float *out) {
-  constexpr int R = 4; __shared__ float lds[32 * PAD];
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row0 = (blockIdx.x * 8 + wave) * R, K = m.K, tok[1] = {0}; float sum[R] = {};
+// out[t] = W x[t] for T <= B bf16 rows xs apart, as k_matvec<B, 0, 0, 0> with out32 (rows VOCAB apart).
+template <int B> KERNEL(256) k_matvec4(const u16 *x, int xs, Lin m, float *out, int T) {
+  constexpr int R = 4; __shared__ float lds[B * 32 * PAD];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row0 = (blockIdx.x * 8 + wave) * R, K = m.K;
+  int tok[B]; UNROLL for (int t = 0; t < B; t++) tok[t] = t < T ? t : T - 1;
+  float sum[R][B]; UNROLL for (int r = 0; r < R; r++) UNROLL for (int t = 0; t < B; t++) sum[r][t] = 0.f;
   for (int col0 = 0; col0 < K; col0 += 1024) {
-    stage<1, 0>(lds, x, 0, tok, K, col0); __syncthreads();
+    stage<B, 0>(lds, x, xs, tok, K, col0); __syncthreads();
     const int c = col0 + lane * 32;
     if (c < K) {
       uint4 q[R]; float scale[R]; const u16 *sc = m.sc + ((i64)blockIdx.x * (K / 32) + c / 32) * 32;
       UNROLL for (int r = 0; r < R; r++) { q[r] = *(const uint4 *)(m.w + (i64)(row0 + r) * m.stride + c / 2); scale[r] = bf(sc[slot_of(wave * R + r)]); }
-      float dot[R] = {};
+      float dot[R][B]; UNROLL for (int r = 0; r < R; r++) UNROLL for (int t = 0; t < B; t++) dot[r][t] = 0.f;
       UNROLL for (int g = 0; g < 8; g++) {   // weights 4g..4g+3: word g / 2, nibbles from bit 16 (g & 1)
-        const f4 v = *(const f4 *)(lds + lane * PAD + g * 4); const int b = (g & 1) * 16;
-        UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r])[g >> 1]; dot[r] += sn(p, b) * v.x + sn(p, b + 4) * v.y + sn(p, b + 8) * v.z + sn(p, b + 12) * v.w; }
+        const int b = (g & 1) * 16;
+        UNROLL for (int t = 0; t < B; t++) {
+          const f4 v = *(const f4 *)(lds + t * 32 * PAD + lane * PAD + g * 4);
+          UNROLL for (int r = 0; r < R; r++) { const u32 p = ((const u32 *)&q[r])[g >> 1]; dot[r][t] += sn(p, b) * v.x + sn(p, b + 4) * v.y + sn(p, b + 8) * v.z + sn(p, b + 12) * v.w; }
+        }
       }
-      UNROLL for (int r = 0; r < R; r++) sum[r] += scale[r] * dot[r];
+      UNROLL for (int r = 0; r < R; r++) UNROLL for (int t = 0; t < B; t++) sum[r][t] += scale[r] * dot[r][t];
     }
     __syncthreads();
   }
-  UNROLL for (int r = 0; r < R; r++) { const float y = wave_sum(sum[r]); if (lane == 0) out[row0 + r] = y; }
+  UNROLL for (int t = 0; t < B; t++) UNROLL for (int r = 0; r < R; r++) { const float y = wave_sum(sum[r][t]); if (lane == 0 && t < T) out[(i64)t * VOCAB + row0 + r] = y; }
 }
 
 // ---- Large batches: int8 activations with one scale per 32 inputs, WMMA. ----
@@ -235,19 +242,34 @@ KERNEL(256) k_mtp_in(const u16 *table, const int *ids, const u16 *rows, const u8
   sa = sbb = 0.f; UNROLL for (int i = 0; i < 8; i++) { sa += red[i][0]; sbb += red[i][1]; } sa = rsqrtf(sa / D + eps); sbb = rsqrtf(sbb / D + eps);
   UNROLL for (int i = 0; i < 3; i++) { const int c = threadIdx.x * 4 + i * 1024; put_bf4(out + t * 2 * D + c, a[i] * sa * bf4(we + c)); put_bf4(out + (t * 2 + 1) * D + c, b[i] * sbb * bf4(wh + c)); }
 }
-KERNEL(256) k_argmax(const float *x, int *out) {
+template <class Out> DEV void argmax(const float *x, Out put) {
   __shared__ float lv[8]; __shared__ int li[8]; const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5; float best = -INFINITY; int at = 0;
   for (int c = threadIdx.x * 4; c < VOCAB; c += 1024) { const f4 v = *(const f4 *)(x + c); UNROLL for (int j = 0; j < 4; j++) if (v[j] > best) { best = v[j]; at = c + j; } }
   const auto take = [&](float v, int i) { if (v > best || (v == best && i < at)) { best = v; at = i; } };
   UNROLL for (int o = 16; o > 0; o >>= 1) { const float v = __shfl_xor(best, o); const int i = __shfl_xor(at, o); take(v, i); }
   if (lane == 0) { lv[wave] = best; li[wave] = at; } __syncthreads();
-  if (threadIdx.x == 0) { UNROLL for (int w = 1; w < 8; w++) take(lv[w], li[w]); *out = at; }
+  if (threadIdx.x == 0) { UNROLL for (int w = 1; w < 8; w++) take(lv[w], li[w]); put(at); }
 }
+KERNEL(256) k_argmax(const float *x, int *out) { argmax(x, [&](int at) { *out = at; }); }
+// Batched: the argmax of row i of x (rows VOCAB apart) goes to *out.p[i].
+struct IdOut { int *p[BROWS]; };
+KERNEL(256) k_argmax_rows(const float *x, IdOut out) { argmax(x + (i64)blockIdx.x * VOCAB, [&](int at) { *out.p[blockIdx.x] = at; }); }
+// Gathers: row i (D bf16 values) from c.src[i] to c.dst[i]; token i of dst from *src.p[i].
+struct RowCopy { const u16 *src[BROWS]; u16 *dst[BROWS]; };
+KERNEL(256) k_copy_rows(RowCopy c) { const int i = blockIdx.x; for (int k = threadIdx.x; k < D / 4; k += 256) ((uint2 *)c.dst[i])[k] = ((const uint2 *)c.src[i])[k]; }
+struct IdSrc { const int *p[BROWS]; };
+KERNEL(32) k_take_ids(IdSrc src, int *dst, int n) { if ((int)threadIdx.x < n) dst[threadIdx.x] = *src.p[threadIdx.x]; }
 
 // ---- Gated DeltaProduct, one head per block: the causal convolution of q, k and v, decay and update gates, the Householder updates
 // of the 64 x 128 state and its gated, normalized readout (the norm's weight is folded into the output projection). A wave owns 8
 // value rows, a lane 4 key columns. Up to MAXROWS tokens keep the state after each one, so a rejected draft only moves the position.
-KERNEL(256) k_gdp(const u16 *__restrict__ x, const u16 *__restrict__ conv, u16 *__restrict__ ring, float *__restrict__ state, const float *a_log, const float *dt_bias, u16 *__restrict__ out, int p0, int T, float eps) {
+// A session of the pass: its T tokens at p0.. are rows row0.. of x and out; its ring and state are this layer's.
+struct GdpSeg { u16 *ring; float *state; int row0, T, p0; };
+struct GdpSegs { GdpSeg s[BATCH]; };
+// Grid (GH, sessions).
+KERNEL(256) k_gdp(const u16 *__restrict__ x0, const u16 *__restrict__ conv, GdpSegs segs, const float *a_log, const float *dt_bias, u16 *__restrict__ out0, float eps) {
+  const GdpSeg sg = segs.s[blockIdx.y]; const int p0 = sg.p0, T = sg.T;
+  const u16 *__restrict__ x = x0 + (i64)sg.row0 * GIN; u16 *__restrict__ out = out0 + (i64)sg.row0 * GOUT; u16 *__restrict__ ring = sg.ring; float *__restrict__ state = sg.state;
   // W tokens at a time: a thread owns channels threadIdx.x + 256 j, loads all their inputs for the W tokens before using any (the
   // conv's last three inputs carry over in registers), and the gates go through LDS, so the token loop never waits on memory.
   constexpr int W = 8, CONV = KD * (1 + HP) + VD * HP, CH = CONV + VD, NC = CH / 256, NG = 1 + HP;

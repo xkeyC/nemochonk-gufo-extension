@@ -17,6 +17,8 @@ namespace gufo::models::nemochonk {
 inline constexpr std::string_view kLayerPattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 inline constexpr int kMaxDrafts = 3;   // the depth the MTP layer was trained for
 inline constexpr int kServeDrafts = 2;  // fastest at 128-12000 tokens of context in the 2026-12-17 bench (3 drafts was 1-7% slower)
+// Batched verification: sessions a call, and their rows (1 + drafts each) in all.
+inline constexpr int kMaxBatch = 4, kBatchRows = 12;
 
 struct Session;
 struct Memory { void *device; std::size_t bytes; };
@@ -49,6 +51,10 @@ class Engine {
               const Inputs *inputs = nullptr);
   // Drafts up to `drafts` tokens after `pending` and evaluates them all. `logits` gets 1 + drafts rows; returns the drafts.
   std::vector<std::int32_t> Verify(Session *, std::int32_t pending, int drafts, Logits *logits);
+  // Verify for several sessions at once: each pass of the drafter and the model runs once for all of them, so the weights are
+  // read once. A session's rows and drafts are the same as its own Verify's. `logits` gets every session's 1 + drafts rows, in order.
+  struct Verification { Session *session; std::int32_t pending; int drafts; std::vector<std::int32_t> *drafted; };
+  void VerifyBatch(std::span<const Verification>, Logits *logits);
   // Keeps `pending` and the first `accepted` drafts of the last Verify.
   void Commit(Session *, int accepted);
 

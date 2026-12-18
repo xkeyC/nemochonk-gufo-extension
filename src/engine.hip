@@ -98,6 +98,7 @@ struct Engine::Impl {
   float *S{}; u16 *A{}, *B{}, *F{}, *U0{}, *U1{}, *H{}, *G{}, *O{}, *W{}, *M{}, *MH{}; float *G32{}, *AO{}, *qs{}, *hs{}, *y{}, *r{}, *wt{}, *scores{}, *probs{}, *qw{}, *logits{};
   u8 *qx{}, *h8{}, *qi{}; int *ids{}, *idx{}, *cnt{}, *gcount{}, *gstart{}, *glist{}, *gn{}; int4 *gblocks{};
   int *pid{}, *vid{}; float *host_logits{}; std::byte *staging{};
+  u16 *HB{}; int *bv{}, *bid{}, *bid2{};   // batched verification: gathered hidden states, verified tokens, the drafter's inputs
   u16 *erows{}; u8 *euse{};   // image inputs of an Append, laid out as pid (pinned)
   std::unique_ptr<VisionEncoder> vision;
   bool profile{std::getenv("NEMOCHONK_PROFILE") != nullptr}; std::map<std::string, std::pair<double, int>> times; std::chrono::steady_clock::time_point last;
@@ -204,92 +205,138 @@ struct Engine::Impl {
     const std::size_t C = chunk, pairs = C * TOPK, places = pairs + NE * 15, sub = std::min<std::size_t>(C, SUB);
     S = Device<float>(C * 3 * D); A = Device<u16>(C * D); B = Device<u16>(C * D); F = Device<u16>(C * D); U0 = Device<u16>(C * D); U1 = Device<u16>(C * D); H = Device<u16>((C + 1) * D); MH = Device<u16>(C * D);
     G = Device<u16>(C * GIN); G32 = Device<float>(C * PN); O = Device<u16>(C * GOUT); W = Device<u16>(C * 12288); M = Device<u16>(C * 2 * D); AO = Device<float>(C * QH * HD);
-    qx = Device<u8>(C * 12288); qs = Device<float>(C * 12288 / 32); h8 = Device<u8>(std::max(places * EH, (std::size_t)MAXROWS * TOPK * EH * 4)); hs = Device<float>(places * EH / 32); y = Device<float>(pairs * LAT); r = Device<float>(C * LAT); wt = Device<float>(pairs); ids = Device<int>(pairs);
+    qx = Device<u8>(C * 12288); qs = Device<float>(C * 12288 / 32); h8 = Device<u8>(std::max(places * EH, (std::size_t)BROWS * TOPK * EH * 4)); hs = Device<float>(places * EH / 32); y = Device<float>(pairs * LAT); r = Device<float>(C * LAT); wt = Device<float>(pairs); ids = Device<int>(pairs);
     gcount = Device<int>(NE); gstart = Device<int>(NE); glist = Device<int>(places); gblocks = Device<int4>(NE + pairs / 16 + 1); gn = Device<int>(1);
     qi = Device<u8>(C * IH * ID); qw = Device<float>(C * IH); scores = Device<float>(sub * ctx); idx = Device<int>(sub * SEL); cnt = Device<int>(sub); probs = Device<float>(std::max(sub * SEL * QH, (std::size_t)MAXROWS * MAX_SPLITS * PART));
-    logits = Device<float>((std::size_t)MAXROWS * VOCAB); host_logits = Pinned<float>((std::size_t)MAXROWS * VOCAB); pid = Pinned<int>(C + MAXROWS); vid = Pinned<int>(MAXROWS);
+    logits = Device<float>((std::size_t)BROWS * VOCAB); host_logits = Pinned<float>((std::size_t)BROWS * VOCAB); pid = Pinned<int>(C + MAXROWS); vid = Pinned<int>(MAXROWS);
+    HB = Device<u16>((std::size_t)BROWS * D); bv = Pinned<int>(BROWS); bid = Pinned<int>(BROWS); bid2 = Device<int>(BROWS);
     erows = Pinned<u16>((C + MAXROWS) * D); euse = Pinned<u8>(C + MAXROWS);
   }
 
   // ---- Forward ----
-  template <int F32, int NORM, int ACT> void Mat(const Lin &m, const void *x, int xs, void *out, int os, bool out32, int T) {
+  // `small` (batched decode) keeps the exact small-batch kernels up to BROWS rows, so a session's numbers don't depend on the batch.
+  template <int F32, int NORM, int ACT> void Mat(const Lin &m, const void *x, int xs, void *out, int os, bool out32, int T, bool small = false) {
     const int g = m.N / 32;
-    switch (T) {
-      case 1: k_matvec<1, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 2: k_matvec<2, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 3: k_matvec<3, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      case 4: k_matvec<4, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); break;
-      default:
-        k_quant<F32><<<T, 256, 0, q>>>(x, xs, m.K, qx, qs, 0, NORM, EPS);
-        k_gemm<ACT><<<dim3((m.N + GBM - 1) / GBM, (T + GBN - 1) / GBN), 256, 0, q>>>(qx, qs, m, out, os, out32, T);
+    const auto vec = [&]<int B>() { k_matvec<B, F32, NORM, ACT><<<g, 256, 0, q>>>(x, xs, m, out, os, out32, T, EPS); };
+    if (T <= MAXROWS || (small && T <= BROWS)) switch (T) {
+      case 1: return vec.template operator()<1>();
+      case 2: return vec.template operator()<2>();
+      case 3: return vec.template operator()<3>();
+      case 4: return vec.template operator()<4>();
+      case 5: case 6: return vec.template operator()<6>();
+      case 7: case 8: return vec.template operator()<8>();
+      default: return vec.template operator()<BROWS>();
     }
+    k_quant<F32><<<T, 256, 0, q>>>(x, xs, m.K, qx, qs, 0, NORM, EPS);
+    k_gemm<ACT><<<dim3((m.N + GBM - 1) / GBM, (T + GBN - 1) / GBN), 256, 0, q>>>(qx, qs, m, out, os, out32, T);
   }
   static Lin Rows(Lin m, int first, int n) { m.w += (i64)first * m.stride; m.sc += (i64)first * m.K / 32; m.N = n; return m; }   // first: a multiple of 32
   void Residual(const u16 *u0, const u16 *u1, const Write &w, const Read &a, const Read &b, int T) { k_residual<<<T, 256, 0, q>>>(S, u0, u1, w, a, b, EPS); Mark("residual"); }
 
-  void RunGdp(const Gdp &g, Session &s, int i, int T, int p0) {
-    Mat<0, 0, 0>(g.proj, A, D, G, GIN, false, T); Mark("gdp in");
-    k_gdp<<<GH, 256, 0, q>>>(G, g.conv, s.ring + (std::size_t)i * RING * QKV, s.gdp + (std::size_t)i * SLOTS * GH * VD * KD, g.a_log, g.dt_bias, O, p0, T, EPS); Mark("gdp scan");
-    Mat<0, 0, 0>(g.out, O, GOUT, U0, D, false, T); Mark("gdp out");
+  // A session's part of a pass: its T tokens at positions p0.. are rows row0.. of the pass's T tokens.
+  struct Seg { Session *s; int row0, T, p0; };
+  struct Cache { u16 *kv; u8 *ik; float *is; };
+  static Cache CacheOf(Session &s, int i) {   // i == NMQA: the drafter's, whose row p is for token p with the hidden state of p - 1
+    return i < NMQA ? Cache{s.kv[i], s.ik[i], s.is[i]} : Cache{s.kv[NMQA] + 2 * HD, s.ik[NMQA] + ID, s.is[NMQA] + 1};
   }
-  void StoreKeys(const Mqa &a, u16 *kv, u8 *ik, float *is, int T, int p0, bool queries) { k_mqa_store<<<T, 256, 0, q>>>(G32, A, a.kw, a.kb, a.c1, a.c2, kv, ik, is, qi, qw, p0, queries, INDEXER_EPS); }
-  void RunMqa(const Mqa &a, u16 *kv, u8 *ik, float *is, int T, int p0) {
-    const bool select = p0 + T > SEL;
-    Mat<0, 0, 0>(select ? a.proj : Rows(a.proj, 0, PIQ), A, D, G32, PN, true, T); StoreKeys(a, kv, ik, is, T, p0, select); Mark("mqa in");
-    for (int o = 0; o < T; o += SUB) {
-      const int n = std::min(SUB, T - o), p = p0 + o, keys = p + n;
-      if (select) { k_mqa_score<<<dim3((keys + KEYS - 1) / KEYS, (n + 3) / 4), 256, 0, q>>>(ik, is, qi + (i64)o * IH * ID, qw + o * IH, scores, keys, p, n); Mark("mqa score"); k_mqa_pick<<<n, PICK, 0, q>>>(scores, keys, p, idx, cnt); Mark("mqa pick"); }
-      if (n <= MAXROWS) {   // probs holds the partials: MAXROWS * MAX_SPLITS * PART floats
-        k_mqa_part<<<dim3((std::min(SEL, keys) + SPLIT - 1) / SPLIT, n), 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs);
-        k_mqa_merge<<<n, 256, 0, q>>>(probs, select ? cnt : nullptr, p, AO + (i64)o * QH * HD); Mark("mqa attend");
-      } else { k_mqa_attend<<<n, 256, 0, q>>>(G32 + (i64)o * PN, kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs, AO + (i64)o * QH * HD); Mark("mqa attend"); }
+
+  void RunGdp(const Gdp &g, int i, std::span<const Seg> segs, int T, bool small) {
+    Mat<0, 0, 0>(g.proj, A, D, G, GIN, false, T, small); Mark("gdp in");
+    GdpSegs gs{}; for (std::size_t j = 0; j < segs.size(); ++j) { Session &s = *segs[j].s; gs.s[j] = {s.ring + (std::size_t)i * RING * QKV, s.gdp + (std::size_t)i * SLOTS * GH * VD * KD, segs[j].row0, segs[j].T, segs[j].p0}; }
+    k_gdp<<<dim3(GH, segs.size()), 256, 0, q>>>(G, g.conv, gs, g.a_log, g.dt_bias, O, EPS); Mark("gdp scan");
+    Mat<0, 0, 0>(g.out, O, GOUT, U0, D, false, T, small); Mark("gdp out");
+  }
+  void StoreKeys(const Mqa &a, Cache c, int row0, int T, int p0, bool queries) {
+    k_mqa_store<<<T, 256, 0, q>>>(G32 + (i64)row0 * PN, A + (i64)row0 * D, a.kw, a.kb, a.c1, a.c2, c.kv, c.ik, c.is, qi + (i64)row0 * IH * ID, qw + row0 * IH, p0, queries, INDEXER_EPS);
+  }
+  void RunMqa(const Mqa &a, int layer, std::span<const Seg> segs, int T, bool small) {
+    bool any = false; for (const Seg &g : segs) any = any || g.p0 + g.T > SEL;
+    Mat<0, 0, 0>(any ? a.proj : Rows(a.proj, 0, PIQ), A, D, G32, PN, true, T, small);
+    for (const Seg &g : segs) StoreKeys(a, CacheOf(*g.s, layer), g.row0, g.T, g.p0, g.p0 + g.T > SEL);
+    Mark("mqa in");
+    for (const Seg &g : segs) {
+      const Cache c = CacheOf(*g.s, layer); const bool select = g.p0 + g.T > SEL;
+      for (int o = 0; o < g.T; o += SUB) {
+        const int n = std::min(SUB, g.T - o), p = g.p0 + o, keys = p + n; const i64 r = g.row0 + o;
+        if (select) { k_mqa_score<<<dim3((keys + KEYS - 1) / KEYS, (n + 3) / 4), 256, 0, q>>>(c.ik, c.is, qi + r * IH * ID, qw + r * IH, scores, keys, p, n); Mark("mqa score"); k_mqa_pick<<<n, PICK, 0, q>>>(scores, keys, p, idx, cnt); Mark("mqa pick"); }
+        if (n <= MAXROWS) {   // probs holds the partials: MAXROWS * MAX_SPLITS * PART floats
+          k_mqa_part<<<dim3((std::min(SEL, keys) + SPLIT - 1) / SPLIT, n), 256, 0, q>>>(G32 + r * PN, c.kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs);
+          k_mqa_merge<<<n, 256, 0, q>>>(probs, select ? cnt : nullptr, p, AO + r * QH * HD); Mark("mqa attend");
+        } else { k_mqa_attend<<<n, 256, 0, q>>>(G32 + r * PN, c.kv, select ? idx : nullptr, select ? cnt : nullptr, p, probs, AO + r * QH * HD); Mark("mqa attend"); }
+      }
     }
-    Mat<1, 0, 0>(a.out, AO, QH * HD, U0, D, false, T); Mark("mqa out");
+    Mat<1, 0, 0>(a.out, AO, QH * HD, U0, D, false, T, small); Mark("mqa out");
   }
-  void RunMoe(const Moe &m, int T) {   // routed experts read B and give U0, shared ones read F and give U1
+  void RunMoe(const Moe &m, int T, bool small) {   // routed experts read B and give U0, shared ones read F and give U1
     const int pairs = T * TOPK, GN = NE + LAT; float *lat = G32 + NE;
-    Mat<0, 0, 0>(m.gate, B, D, G32, GN, true, T); k_route<<<T, 256, 0, q>>>(G32, GN, m.bias, ids, wt); Mark("route");
-    if (T <= MAXROWS) { float *h = reinterpret_cast<float *>(h8); k_expert<1><<<dim3(EH / 32, pairs), 256, 0, q>>>(lat, GN, ids, m.e1, h); Mark("experts 1"); k_expert<0><<<dim3(LAT / 32, pairs), 256, 0, q>>>(h, EH, ids, m.e2, y); Mark("experts 2"); }
+    Mat<0, 0, 0>(m.gate, B, D, G32, GN, true, T, small); k_route<<<T, 256, 0, q>>>(G32, GN, m.bias, ids, wt); Mark("route");
+    if (T <= MAXROWS || small) { float *h = reinterpret_cast<float *>(h8); k_expert<1><<<dim3(EH / 32, pairs), 256, 0, q>>>(lat, GN, ids, m.e1, h); Mark("experts 1"); k_expert<0><<<dim3(LAT / 32, pairs), 256, 0, q>>>(h, EH, ids, m.e2, y); Mark("experts 2"); }
     else {
       const int places = pairs + NE * 15, nb = std::min(NE + pairs / (16 * TILES), pairs); Check(hipMemsetAsync(gcount, 0, NE * 4, q), "memset"); Check(hipMemsetAsync(glist, 0xff, places * 4, q), "memset");
       k_group_count<<<(pairs + 255) / 256, 256, 0, q>>>(ids, pairs, gcount); k_group_plan<<<1, 32, 0, q>>>(gcount, gstart, gblocks, gn); k_group_place<<<(pairs + 255) / 256, 256, 0, q>>>(ids, pairs, gstart, glist);
       k_quant<1><<<T, 256, 0, q>>>(lat, GN, LAT, qx, qs, 1, 0, EPS); Mark("experts group");
       k_expert_tiles<1><<<dim3(EH / EBM, nb), 256, 0, q>>>(qx, qs, glist, gblocks, gn, m.e1, h8, hs); Mark("experts 1"); k_expert_tiles<0><<<dim3(LAT / EBM, nb), 256, 0, q>>>(h8, hs, glist, gblocks, gn, m.e2, y, nullptr); Mark("experts 2");
     }
-    k_expert_sum<<<dim3(LAT / 256, T), 256, 0, q>>>(y, wt, r); Mat<1, 1, 0>(m.up, r, LAT, U0, D, false, T); Mark("experts out");
-    Mat<0, 0, 1>(m.w1, F, D, W, EH, false, T); Mat<0, 0, 0>(m.w2, W, EH, U1, D, false, T); Mark("shared experts");
+    k_expert_sum<<<dim3(LAT / 256, T), 256, 0, q>>>(y, wt, r); Mat<1, 1, 0>(m.up, r, LAT, U0, D, false, T, small); Mark("experts out");
+    Mat<0, 0, 1>(m.w1, F, D, W, EH, false, T, small); Mat<0, 0, 0>(m.w2, W, EH, U1, D, false, T, small); Mark("shared experts");
   }
-  // T tokens at p0: hidden states (after the final norm) to `hidden`.
-  void Run(Session &s, const int *tokens, int T, int p0, u16 *hidden, const u16 *er = nullptr, const u8 *eu = nullptr) {
+  // The T tokens of `segs`: hidden states (after the final norm) to `hidden`.
+  void Run(std::span<const Seg> segs, const int *tokens, int T, u16 *hidden, const u16 *er, const u8 *eu, bool small) {
     const Read none{}; const Write keep{}; readout.out = hidden; last = std::chrono::steady_clock::now();
     k_embed<<<T, 256, 0, q>>>(embed, tokens, er, eu, S); Mark("embed"); Residual(nullptr, nullptr, keep, blocks[0].mix, blocks[0].shortcut, T);
     for (std::size_t i = 0; i < blocks.size(); ++i) {
       const Block &b = blocks[i]; const Read &a = i + 1 < blocks.size() ? blocks[i + 1].mix : readout, &c = i + 1 < blocks.size() ? blocks[i + 1].shortcut : none;
-      if (b.gdp >= 0) RunGdp(gdp[b.gdp], s, b.gdp, T, p0); else RunMqa(mqa[b.mqa], s.kv[b.mqa], s.ik[b.mqa], s.is[b.mqa], T, p0);
+      if (b.gdp >= 0) RunGdp(gdp[b.gdp], b.gdp, segs, T, small); else RunMqa(mqa[b.mqa], b.mqa, segs, T, small);
       if (!b.dense && b.moe < 0) { Residual(U0, nullptr, b.attn, a, c, T); continue; }
       Residual(U0, nullptr, b.attn, b.pre, none, T);
-      if (b.dense) { Mat<0, 0, 1>(b.w1, F, D, W, 12288, false, T); Mat<0, 0, 0>(b.w2, W, 12288, U0, D, false, T); Mark("dense"); Residual(U0, nullptr, b.ffn, a, c, T); }
-      else { RunMoe(moe[b.moe], T); Residual(U0, U1, b.ffn, a, c, T); }
+      if (b.dense) { Mat<0, 0, 1>(b.w1, F, D, W, 12288, false, T, small); Mat<0, 0, 0>(b.w2, W, 12288, U0, D, false, T, small); Mark("dense"); Residual(U0, nullptr, b.ffn, a, c, T); }
+      else { RunMoe(moe[b.moe], T, small); Residual(U0, U1, b.ffn, a, c, T); }
     }
+  }
+  // T tokens of one session at p0.
+  void Run(Session &s, const int *tokens, int T, int p0, u16 *hidden, const u16 *er = nullptr, const u8 *eu = nullptr) {
+    const Seg seg{&s, 0, T, p0}; Run({&seg, 1}, tokens, T, hidden, er, eu, false);
+  }
+  // The drafter's input rows: normed token embeddings with the normed hidden states h (row t: the state before token t).
+  void DraftIn(const int *tokens, int T, const u16 *h, const u16 *er, const u8 *eu, bool small) {
+    const Write set{{0, 0, 0}, {1, 0, 0}};
+    k_mtp_in<<<T, 256, 0, q>>>(embed, tokens, er, eu, h, we, wh, M, EPS); Mat<0, 0, 0>(eagle, M, 2 * D, U0, D, false, T, small); k_residual<<<T, 256, 0, q>>>(S, U0, nullptr, set, mtp_mix, mtp_shortcut, EPS); Mark("draft in");
+  }
+  // The rest of the drafter: stores its keys and gives the hidden states MH.
+  void DraftRest(std::span<const Seg> segs, int T, bool small) {
+    const Read none{}; const Write add{{1, 1, 1}, {1, 0, 0}};
+    RunMqa(mqa[NMQA], NMQA, segs, T, small); Residual(U0, nullptr, add, mtp_pre, none, T); RunMoe(moe.back(), T, small); Residual(U0, U1, add, mtp_out, none, T);
   }
   // The drafter on tokens at positions first..first + n - 1, h: the hidden state of position first - 1. Stores its keys; with `draft`
   // also gives the hidden states MH and writes the most likely next token.
   void Drafter(Session &s, const int *tokens, int n, int first, const u16 *h, int *draft, const u16 *er = nullptr, const u8 *eu = nullptr) {
-    const Mqa &a = mqa[NMQA]; const Read none{}; const Write set{{0, 0, 0}, {1, 0, 0}}, add{{1, 1, 1}, {1, 0, 0}}; u16 *kv = s.kv[NMQA] + 2 * HD; u8 *ik = s.ik[NMQA] + ID; float *is = s.is[NMQA] + 1; const int p0 = first - 1;
-    k_mtp_in<<<n, 256, 0, q>>>(embed, tokens, er, eu, h, we, wh, M, EPS); Mat<0, 0, 0>(eagle, M, 2 * D, U0, D, false, n); k_residual<<<n, 256, 0, q>>>(S, U0, nullptr, set, mtp_mix, mtp_shortcut, EPS); Mark("draft in");
-    if (!draft) { Mat<0, 0, 0>(Rows(a.proj, PK, PIW - PK), A, D, G32 + PK, PN, true, n); StoreKeys(a, kv, ik, is, n, p0, false); Mark("draft keys"); return; }
-    RunMqa(a, kv, ik, is, n, p0); Residual(U0, nullptr, add, mtp_pre, none, n); RunMoe(moe.back(), n); Residual(U0, U1, add, mtp_out, none, n);
-    k_matvec4<<<VOCAB / 32, 256, 0, q>>>(MH + (i64)(n - 1) * D, head4, logits); k_argmax<<<1, 256, 0, q>>>(logits, draft); Mark("draft head");
+    const int p0 = first - 1; DraftIn(tokens, n, h, er, eu, false);
+    if (!draft) { const Mqa &a = mqa[NMQA]; Mat<0, 0, 0>(Rows(a.proj, PK, PIW - PK), A, D, G32 + PK, PN, true, n); StoreKeys(a, CacheOf(s, NMQA), 0, n, p0, false); Mark("draft keys"); return; }
+    const Seg seg{&s, 0, n, p0}; DraftRest({&seg, 1}, n, false);
+    k_matvec4<1><<<VOCAB / 32, 256, 0, q>>>(MH + (i64)(n - 1) * D, D, head4, logits, 1); k_argmax<<<1, 256, 0, q>>>(logits, draft); Mark("draft head");
   }
-  void Head(const u16 *hidden, int n, Logits *out) {
-    Mat<0, 0, 0>(head, hidden, D, logits, VOCAB, true, n); Check(hipMemcpyAsync(host_logits, logits, (std::size_t)n * VOCAB * 4, hipMemcpyDeviceToHost, q), "logits"); Sync(); Mark("head");
+  // Drafts for several sessions: the last row of each segment proposes a token, written to *out.p[j]. h: one row per token.
+  void DraftBatch(std::span<const Seg> segs, const int *tokens, int T, const u16 *h, const IdOut &out) {
+    DraftIn(tokens, T, h, nullptr, nullptr, true); DraftRest(segs, T, true);
+    RowCopy last{}; for (std::size_t j = 0; j < segs.size(); ++j) { last.src[j] = MH + (i64)(segs[j].row0 + segs[j].T - 1) * D; last.dst[j] = HB + (i64)j * D; }
+    const int n = segs.size(); k_copy_rows<<<n, 256, 0, q>>>(last);
+    switch (n) {
+      case 1: k_matvec4<1><<<VOCAB / 32, 256, 0, q>>>(HB, D, head4, logits, n); break;
+      case 2: k_matvec4<2><<<VOCAB / 32, 256, 0, q>>>(HB, D, head4, logits, n); break;
+      case 3: k_matvec4<3><<<VOCAB / 32, 256, 0, q>>>(HB, D, head4, logits, n); break;
+      default: k_matvec4<BATCH><<<VOCAB / 32, 256, 0, q>>>(HB, D, head4, logits, n);
+    }
+    k_argmax_rows<<<n, 256, 0, q>>>(logits, out); Mark("draft head");
+  }
+  void Head(const u16 *hidden, int n, Logits *out, bool small = false) {
+    Mat<0, 0, 0>(head, hidden, D, logits, VOCAB, true, n, small); Check(hipMemcpyAsync(host_logits, logits, (std::size_t)n * VOCAB * 4, hipMemcpyDeviceToHost, q), "logits"); Sync(); Mark("head");
     if (out) out->assign(host_logits, host_logits + (std::size_t)n * VOCAB);
   }
   const u16 *HiddenAt(const Session &s, int p) const { return s.hid + (i64)(p - s.hid_base) * D; }
 };
 
 Engine::Engine(const std::string &dir, int context, int chunk) : impl_(std::make_unique<Impl>()) {
-  auto &m = *impl_; m.ctx = (context + KEYS - 1) / KEYS * KEYS; m.chunk = std::max(chunk, MAXROWS + 1); Check(hipStreamCreate(&m.q), "stream");
+  auto &m = *impl_; m.ctx = (context + KEYS - 1) / KEYS * KEYS; m.chunk = std::max(chunk, BROWS + 1); Check(hipStreamCreate(&m.q), "stream");
   m.Scratch(); const std::size_t scratch = m.bytes; m.LoadModel(dir); m.weights = m.bytes - scratch;
 }
 Engine::~Engine() {
@@ -351,6 +398,52 @@ std::vector<std::int32_t> Engine::Verify(Session *s, std::int32_t pending, int d
   for (int i = 2; i <= drafts; ++i) m.Drafter(*s, m.vid + i - 1, 1, P + i - 1, m.MH + (i == 2 ? (i64)(n - 1) * D : 0), m.vid + i);
   m.Run(*s, m.vid, drafts + 1, P, s->hid); s->hid_base = P; m.Head(s->hid, drafts + 1, logits);
   s->drafted.assign(m.vid + 1, m.vid + 1 + drafts); return s->drafted;
+}
+void Engine::VerifyBatch(std::span<const Verification> v, Logits *logits) {
+  auto &m = *impl_; using Seg = Impl::Seg; const int count = v.size(); int rows = 0;
+  if (count < 1 || count > kMaxBatch) throw std::invalid_argument("nemochonk: bad batch size");
+  std::vector<int> at(count);   // a session's first row in the model's pass
+  for (int b = 0; b < count; ++b) {
+    const Verification &x = v[b]; const int P = x.session->pos;
+    if (P < 1 || x.drafts < 1 || x.drafts > kMaxDrafts || P + 1 + x.drafts > m.ctx || !x.drafted) throw std::invalid_argument("nemochonk: bad draft count");
+    for (int c = 0; c < b; ++c) if (v[c].session == x.session) throw std::invalid_argument("nemochonk: a session twice in a batch");
+    at[b] = rows; rows += 1 + x.drafts;
+  }
+  if (rows > BROWS) throw std::invalid_argument("nemochonk: too many rows in a batch");
+  m.last = std::chrono::steady_clock::now();
+  // The drafter catches up on each session's accepted drafts and proposes the token after `pending`.
+  std::vector<Seg> segs; RowCopy h{}; IdOut out{}; std::vector<int> last(count); int n = 0;
+  for (int b = 0; b < count; ++b) {
+    Session &s = *v[b].session; const int k = s.tail.size() + 1;
+    if (n + k > BROWS) throw std::invalid_argument("nemochonk: too many rows in a batch");
+    std::copy(s.tail.begin(), s.tail.end(), m.bid + n); m.bid[n + k - 1] = v[b].pending; m.bv[at[b]] = v[b].pending;
+    for (int t = 0; t < k; ++t) { h.src[n + t] = m.HiddenAt(s, s.mtp_pos - 1 + t); h.dst[n + t] = m.HB + (i64)(n + t) * D; }
+    segs.push_back({&s, n, k, s.mtp_pos - 1}); out.p[b] = m.bv + at[b] + 1; last[b] = n + k - 1; n += k;
+  }
+  k_copy_rows<<<n, 256, 0, m.q>>>(h); m.DraftBatch(segs, m.bid, n, m.HB, out);
+  // Each further draft: one row a session that wants it, after its last draft and from the drafter's state there.
+  for (int i = 2; i <= kMaxDrafts; ++i) {
+    segs.clear(); h = {}; out = {}; IdSrc ids{}; std::vector<int> row(count, -1); n = 0;
+    for (int b = 0; b < count; ++b) {
+      if (v[b].drafts < i) continue;
+      Session &s = *v[b].session; ids.p[n] = m.bv + at[b] + i - 1; h.src[n] = m.MH + (i64)last[b] * D; h.dst[n] = m.HB + (i64)n * D;
+      segs.push_back({&s, n, 1, s.pos + i - 2}); out.p[n] = m.bv + at[b] + i; row[b] = n++;
+    }
+    if (!n) break;
+    k_take_ids<<<1, 32, 0, m.q>>>(ids, m.bid2, n); k_copy_rows<<<n, 256, 0, m.q>>>(h); m.DraftBatch(segs, m.bid2, n, m.HB, out);
+    for (int b = 0; b < count; ++b) if (row[b] >= 0) last[b] = row[b];
+  }
+  // The model on every session's pending token and drafts.
+  segs.clear(); h = {};
+  for (int b = 0; b < count; ++b) {
+    Session &s = *v[b].session; segs.push_back({&s, at[b], 1 + v[b].drafts, s.pos});
+    for (int t = 0; t <= v[b].drafts; ++t) { h.src[at[b] + t] = m.H + (i64)(at[b] + t) * D; h.dst[at[b] + t] = s.hid + (i64)t * D; }
+  }
+  m.Run(segs, m.bv, rows, m.H, nullptr, nullptr, true); k_copy_rows<<<rows, 256, 0, m.q>>>(h); m.Head(m.H, rows, logits, true);
+  for (int b = 0; b < count; ++b) {
+    Session &s = *v[b].session; s.hid_base = s.pos;
+    s.drafted.assign(m.bv + at[b] + 1, m.bv + at[b] + 1 + v[b].drafts); *v[b].drafted = s.drafted;
+  }
 }
 void Engine::Commit(Session *s, int accepted) { s->tail.assign(s->drafted.begin(), s->drafted.begin() + accepted); s->mtp_pos = s->pos + 1; s->pos += 1 + accepted; s->drafted.clear(); }
 

@@ -2,6 +2,8 @@
 // reference writes them; then checks that drafting gives the same text, and with `bench` measures speed.
 // oracle DIR PROMPTS OUT profile N DRAFTS TOKENS: no checks; decodes TOKENS tokens after an N-token prompt and prints the
 // CLOCK_MONOTONIC and CLOCK_BOOTTIME window around it, for a kernel trace (rocprofv3 --kernel-trace) of decode alone.
+// oracle DIR PROMPTS OUT batch N DRAFTS TOKENS: greedy text of N sessions (the prompts in turn), each alone and then the first
+// 1..N verified together (VerifyBatch); checks that the texts match and prints the speeds.
 // NEMOCHONK_CONTEXT sets the engine's context (default 16384); a profile prompt must fit in it.
 #include <algorithm>
 #include <chrono>
@@ -40,10 +42,44 @@ static int Greedy(Engine &e, Session *s, Engine::Logits l, int n, int drafts, st
   }
   return steps;
 }
+// Greedy text of several sessions, verified together while they still want tokens; returns passes.
+static int GreedyBatch(Engine &e, const std::vector<Session *> &ss, const std::vector<Engine::Logits> &ls, int n, int drafts, std::vector<std::vector<int>> &out) {
+  const int V = e.vocab(), B = ss.size(); std::vector<int> next(B); std::vector<std::vector<std::int32_t>> d(B); Engine::Logits l; int passes = 0; out.assign(B, {});
+  for (int b = 0; b < B; ++b) { next[b] = Best(ls[b].data(), V); out[b] = {next[b]}; }
+  while (true) {
+    std::vector<Engine::Verification> v; std::vector<int> who;
+    for (int b = 0; b < B; ++b) if ((int)out[b].size() < n) { v.push_back({ss[b], next[b], drafts, &d[b]}); who.push_back(b); }
+    if (v.empty()) return passes;
+    ++passes; e.VerifyBatch(v, &l); std::size_t row = 0;
+    for (const int b : who) {
+      int k = 0; while (true) { next[b] = Best(l.data() + (row + k) * V, V); out[b].push_back(next[b]); if (k < drafts && d[b][k] == next[b]) ++k; else break; }
+      e.Commit(ss[b], k); row += 1 + drafts;
+    }
+  }
+}
 int main(int argc, char **argv) try {
   std::setvbuf(stdout, nullptr, _IOLBF, 0); const bool bench = argc > 4; auto t0 = Clock::now(); Engine e(argv[1], std::getenv("NEMOCHONK_CONTEXT") ? std::atoi(std::getenv("NEMOCHONK_CONTEXT")) : 16384, 2048);
   std::printf("loaded in %.1f s: weights %.2f GB, scratch %.2f GB, session %.3f GB\n", Ms(t0) / 1e3, e.weight_bytes() / 1e9, e.scratch_bytes() / 1e9, e.session_bytes() / 1e9);
   Session *s = e.Create(); std::ifstream in(argv[2]); std::ofstream out(argv[3]); std::string line; bool first = true; const int V = e.vocab(); std::vector<int> longest;
+  if (argc > 7 && std::string(argv[4]) == "batch") {
+    std::vector<std::vector<int>> prompts; std::vector<std::string> names;
+    while (std::getline(in, line)) { std::istringstream is(line); std::string name; is >> name; std::vector<int> ids; for (int i; is >> i;) ids.push_back(i); prompts.push_back(ids); names.push_back(name); }
+    const int B = std::stoi(argv[5]), d = std::stoi(argv[6]), tokens = std::stoi(argv[7]); std::vector<Session *> ss{s}; while ((int)ss.size() < B) ss.push_back(e.Create());
+    const auto prompt = [&](int b) -> const std::vector<int> & { return prompts[b % prompts.size()]; };
+    std::vector<Engine::Logits> ls(B); std::vector<std::vector<int>> alone(B); std::vector<double> solo(B); std::vector<int> steps(B); bool ok = true;
+    { Prompt(e, ss[0], prompt(0), &ls[0]); std::vector<int> g; Greedy(e, ss[0], ls[0], 32, d, g); }   // warm up
+    for (int b = 0; b < B; ++b) { Prompt(e, ss[b], prompt(b), &ls[b]); t0 = Clock::now(); steps[b] = Greedy(e, ss[b], ls[b], tokens, d, alone[b]); solo[b] = Ms(t0); alone[b].resize(tokens);
+      std::printf("alone %d (%s, %zu tokens): %.1f tok/s, %.2f ms/step, %.2f tok/step\n", b, names[b % names.size()].c_str(), prompt(b).size(), (tokens - 1) / solo[b] * 1e3, solo[b] / steps[b], double(tokens - 1) / steps[b]); }
+    for (int n = 1; n <= B; ++n) {
+      std::vector<Session *> sub(ss.begin(), ss.begin() + n); std::vector<Engine::Logits> sl(n); std::vector<std::vector<int>> together;
+      for (int b = 0; b < n; ++b) Prompt(e, ss[b], prompt(b), &sl[b]);
+      t0 = Clock::now(); const int passes = GreedyBatch(e, sub, sl, tokens, d, together); const double both = Ms(t0); double sum = 0; std::string same;
+      for (int b = 0; b < n; ++b) { together[b].resize(tokens); int k = 0; while (k < tokens && together[b][k] == alone[b][k]) ++k; ok = ok && k == tokens; same += " " + std::to_string(k); sum += solo[b]; }
+      std::printf("batch %d drafts %d: alone %.1f tok/s in all, together %.1f tok/s in all (%.2f ms/pass); same tokens of %d:%s\n", n, d, n * (tokens - 1) / sum * 1e3, n * (tokens - 1) / both * 1e3, both / passes, tokens, same.c_str());
+    }
+    std::printf("%s\n", ok ? "SAME" : "DIFFERENT");
+    for (int b = 1; b < B; ++b) e.Destroy(ss[b]); e.Destroy(s); return ok ? 0 : 3;
+  }
   if (argc > 7 && std::string(argv[4]) == "profile") {
     while (std::getline(in, line)) { std::istringstream is(line); std::string name; is >> name; std::vector<int> ids; for (int i; is >> i;) ids.push_back(i); if (ids.size() > longest.size()) longest = ids; }
     const int n = std::stoi(argv[5]), d = std::stoi(argv[6]), tokens = std::stoi(argv[7]); std::vector<int> ids, g; Engine::Logits l;
