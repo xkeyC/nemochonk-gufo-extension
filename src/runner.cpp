@@ -38,6 +38,8 @@ using cache::Rows;
 using cache::TransferResult;
 
 constexpr std::string_view kModelId = "NemoChonk-Nano-95B-A7B", kStateAbi = "nemochonk-state-v1";
+// Bumped whenever the vision encoder's numbers change: cached states hold image tokens' effects.
+constexpr std::string_view kVisionAbi = "pixtral-fp16-v1";
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr int kChunk = 2048;   // prompt tokens per pass
 
@@ -55,7 +57,6 @@ constexpr cache::ComponentId kRowsId{1}, kStateId{2}, kLogitsId{3};
 constexpr std::size_t kBackingPage = 65536, kBackingBlockMetadata = 1024,
                       kBackingHeader = 4096, kBackingReserve = 4ULL << 20;
 constexpr std::size_t kBatchTransferStreams = 16;
-constexpr std::size_t kRamCacheBytes = std::size_t{4} << 30;   // the automatic RAM prompt cache, at most
 
 using Coverage = std::vector<std::pair<std::size_t, std::size_t>>;
 bool Covered(Coverage ranges, std::size_t end) {
@@ -498,7 +499,7 @@ public:
       : tokenizer_(std::move(tokenizer)), engine_(std::move(engine)), sessions_(sessions), drafts_(drafts) {
     const std::string id = "schema=gufo-text-continuation-v2\nmodel_kind=nemochonk\n" +
                            (fingerprint.empty() ? "model_instance=" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) : "artifact_id=" + fingerprint) +
-                           "\nstate_abi=" + std::string(kStateAbi) + "\ncontext_tokens=" + std::to_string(engine_->context()) + "\n";
+                           "\nstate_abi=" + std::string(kStateAbi) + "\nvision_abi=" + std::string(kVisionAbi) + "\ncontext_tokens=" + std::to_string(engine_->context()) + "\n";
     identity_.assign(id.begin(), id.end());
   }
 
@@ -532,7 +533,9 @@ public:
             .state_capacity_bytes = capacity,
             .per_request_state_bytes = engine_->session_bytes(),
             .temporary_scratch_bytes = 0,
-            .retained_snapshot_capacity_bytes = std::min(ext::HostSnapshotBudgetBytes(), kRamCacheBytes),
+            // The automatic RAM prompt cache follows the host's budget (half the pinnable memory) as gufo's own runners do;
+            // --cache-ram-bytes sets it explicitly, up to the ceiling.
+            .retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes(),
             .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),
             .requires_device_runtime_lock = true};
   }
@@ -796,6 +799,30 @@ private:
 
 }  // namespace
 
+// An identity of the checkpoint that survives the process, for the disk cache (gufo leaves the fingerprint to runners, and
+// its helpers hash GGUF files only): sha256 of each safetensors file's name, size and JSON header, in name order, then of
+// params.json and tekken.json. The headers hold every tensor's name, type, shape and offsets, so another checkpoint differs;
+// reading them is cheap where hashing ~63 GB of weights would take minutes at each start.
+std::string CheckpointIdentity(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> files;
+  for (const auto& e : std::filesystem::directory_iterator(dir))
+    if (e.is_regular_file() && e.path().extension() == ".safetensors") files.push_back(e.path());
+  std::ranges::sort(files);
+  if (files.empty()) throw std::runtime_error("no safetensors files to fingerprint");
+  crypto::Sha256Hasher h;
+  const auto add = [&](std::string_view s) { h.Update(std::span(reinterpret_cast<const std::uint8_t*>(s.data()), s.size())); };
+  for (const auto& f : files) {
+    std::ifstream in(f, std::ios::binary); std::uint64_t n = 0;
+    if (!in.read(reinterpret_cast<char*>(&n), 8) || n > (std::uint64_t{100} << 20)) throw std::runtime_error("bad safetensors header in " + f.string());
+    std::string header(n, '\0'); in.read(header.data(), static_cast<std::streamsize>(n));
+    add(f.filename().string()); add("\n" + std::to_string(std::filesystem::file_size(f)) + "\n"); add(header);
+  }
+  for (const char* name : {"params.json", "tekken.json"}) {
+    std::ifstream in(dir / name, std::ios::binary); add(name); add(std::string{std::istreambuf_iterator<char>(in), {}});
+  }
+  return h.FinishHex();
+}
+
 bool Probe(std::string_view model_root) {
   std::error_code ec;
   const std::filesystem::path dir(model_root);
@@ -816,7 +843,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(const ext::TextRunnerOptions&
     auto tokenizer = std::make_unique<Tokenizer>((std::filesystem::path(options.model_path) / "tekken.json").string());
     auto engine = std::make_unique<Engine>(options.model_path, static_cast<int>(options.max_context ? options.max_context : kDefaultContext), kChunk);
     if (static_cast<std::size_t>(engine->vocab()) != tokenizer->size()) throw std::runtime_error("the tokenizer and the model differ in size");
-    return std::make_shared<Runner>(std::move(tokenizer), std::move(engine), options.session_count, drafts, options.disk_cache.model_artifact_fingerprint);
+    std::string fingerprint = options.disk_cache.model_artifact_fingerprint;
+    if (fingerprint.empty() && !options.disk_cache.directory.empty()) fingerprint = "safetensors-headers:" + CheckpointIdentity(options.model_path);
+    return std::make_shared<Runner>(std::move(tokenizer), std::move(engine), options.session_count, drafts, fingerprint);
   } catch (const std::exception& e) {
     if (error) *error = std::string("NemoChonk: ") + e.what();
     return nullptr;
