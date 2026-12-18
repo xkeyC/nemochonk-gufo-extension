@@ -1,8 +1,8 @@
 // NemoChonk's Pixtral vision encoder. The equations follow Mistral's reference (vLLM's pixtral.py with the Mistral checkpoint
 // layout): a 14 x 14 patch convolution, RMSNorm, 30 pre-norm layers with 2D rotary attention over all patches of the image and
 // a SwiGLU feed-forward, then the projector norm, the 2 x 2 patch merger (F.unfold order) and the GELU(tanh) adapter.
-// Matrix products are fp16 x fp16 -> fp32 with hipBLAS (the bf16 weights converted at load; norm weights stay bf16); the residual
-// stream and softmax are fp32. fp16 activations keep this within 7e-4 NMSE of a float32 forward where bf16 ones give 1.3e-2:
+// Matrix products are fp16 x fp16 -> fp32 with hipBLASLt (the bf16 weights converted at load; norm weights stay bf16), and
+// attention is one fused kernel; the residual stream and softmax are fp32. fp16 activations keep this within 7e-4 NMSE of a float32 forward where bf16 ones give 1.3e-2:
 // most of that came from the SwiGLU product, which reaches ~5e4 and so is stored scaled by 1/64.
 #include "vision_encoder.hpp"
 
@@ -27,7 +27,6 @@ namespace {
 typedef unsigned short u16; typedef long long i64;
 constexpr int VD = 2048, VH = 16, VHD = 128, VFF = 6144, VL = 30, PATCH_IN = 3 * kPatch * kPatch, OUT = VisionEncoder::kDim;
 constexpr float VEPS = 1e-5f, ROPE_THETA = 10000.f, ACT_SCALE = 64.f;
-constexpr std::size_t SCORE_BUDGET = std::size_t{1} << 30;   // bytes of fp32 attention scores at a time
 
 void Check(hipError_t rc, const char *what) { if (rc != hipSuccess) throw std::runtime_error(std::string("nemochonk vision: ") + what + ": " + hipGetErrorString(rc)); }
 void CheckBlas(hipblasStatus_t rc, const char *what) { if (rc != HIPBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("nemochonk vision: hipBLAS ") + what + " failed (" + std::to_string(static_cast<int>(rc)) + ")"); }
@@ -40,12 +39,6 @@ __device__ __forceinline__ float block_sum(float v, float *red) {   // 256 threa
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
   __syncthreads(); float s = 0.f; for (int i = 0; i < 8; ++i) s += red[i]; __syncthreads(); return s;
 }
-__device__ __forceinline__ float block_max(float v, float *red) {
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o));
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-  __syncthreads(); float s = red[0]; for (int i = 1; i < 8; ++i) s = fmaxf(s, red[i]); __syncthreads(); return s;
-}
-
 // Patches of a 3 x H x W image, row-major, each as (channel, y, x) to match the convolution weight's [out][3][14][14].
 __global__ void k_patchify(const float *pix, int H, int W, u16 *out) {
   const int p = blockIdx.x, pw = W / kPatch, py = p / pw, px = p % pw;
@@ -61,26 +54,20 @@ __global__ void k_rms(const float *x, int n, const u16 *w, u16 *out16, float *ou
   const float s = rsqrtf(block_sum(ss, red) / n + eps);
   for (int i = threadIdx.x; i < n; i += 256) { const float v = r[i] * s * bf(w[i]); if (out16) out16[static_cast<i64>(blockIdx.x) * n + i] = to_h(v); else out32[static_cast<i64>(blockIdx.x) * n + i] = v; }
 }
-// Rotary embedding of q and k (from the fused q, k, v rows) with Pixtral's 2D frequencies. Pair (2i, 2i+1)
+// Rotary embedding of q and k (from the fused q, k, v rows) with Pixtral's 2D frequencies, all three out head-major
+// ([head][patch][128]) for the attention kernel. Pair (2i, 2i+1)
 // of a head turns by row * f[2i] for i < 32 and by column * f[2(i - 32) + 1] for i >= 32, f[j] = theta^(-2j / 128). To fp16.
-__global__ void k_rope_split(const float *qkv, int cols, u16 *q, u16 *k, u16 *v) {
+__global__ void k_rope_split(const float *qkv, int cols, i64 n, u16 *q, u16 *k, u16 *v) {
   const i64 p = blockIdx.x; const int row = static_cast<int>(p / cols), col = static_cast<int>(p % cols); const float *s = qkv + p * 3 * VD;
+  const auto at = [&](int c) { return (c / VHD) * n * VHD + p * VHD + c % VHD; };
   for (int t = threadIdx.x; t < VD / 2; t += 256) {
     const int i = t % (VHD / 2), j = i < 32 ? 2 * i : 2 * (i - 32) + 1;
     const float f = powf(ROPE_THETA, -2.f * j / VHD), a = (i < 32 ? row : col) * f, c = cosf(a), sn = sinf(a);
     const float q0 = s[2 * t], q1 = s[2 * t + 1], k0 = s[VD + 2 * t], k1 = s[VD + 2 * t + 1];
-    q[p * VD + 2 * t] = to_h(q0 * c - q1 * sn); q[p * VD + 2 * t + 1] = to_h(q0 * sn + q1 * c);
-    k[p * VD + 2 * t] = to_h(k0 * c - k1 * sn); k[p * VD + 2 * t + 1] = to_h(k0 * sn + k1 * c);
+    q[at(2 * t)] = to_h(q0 * c - q1 * sn); q[at(2 * t) + 1] = to_h(q0 * sn + q1 * c);
+    k[at(2 * t)] = to_h(k0 * c - k1 * sn); k[at(2 * t) + 1] = to_h(k0 * sn + k1 * c);
   }
-  for (int t = threadIdx.x; t < VD; t += 256) v[p * VD + t] = to_h(s[2 * VD + t]);
-}
-// Softmax of fp32 score rows (scaled) into fp16 probabilities.
-__global__ void k_softmax(const float *s, i64 n, float scale, u16 *p) {
-  __shared__ float red[8]; const float *r = s + static_cast<i64>(blockIdx.x) * n; u16 *o = p + static_cast<i64>(blockIdx.x) * n;
-  float m = -INFINITY; for (i64 i = threadIdx.x; i < n; i += 256) m = fmaxf(m, r[i]);
-  m = block_max(m, red); float sum = 0.f; for (i64 i = threadIdx.x; i < n; i += 256) sum += expf((r[i] - m) * scale);
-  const float inv = 1.f / block_sum(sum, red);
-  for (i64 i = threadIdx.x; i < n; i += 256) o[i] = to_h(expf((r[i] - m) * scale) * inv);
+  for (int t = threadIdx.x; t < VD; t += 256) v[at(t)] = to_h(s[2 * VD + t]);
 }
 __global__ void k_to_f16(const float *x, i64 n, u16 *out) { for (i64 i = blockIdx.x * 256LL + threadIdx.x; i < n; i += gridDim.x * 256LL) out[i] = to_h(x[i]); }
 __global__ void k_to_bf16(const float *x, i64 n, u16 *out) { for (i64 i = blockIdx.x * 256LL + threadIdx.x; i < n; i += gridDim.x * 256LL) out[i] = to_bf(x[i]); }
@@ -105,6 +92,71 @@ __global__ void k_gelu_tanh(const float *x, i64 n, u16 *out) {
     const float v = x[i]; out[i] = to_h(0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))));
   }
 }
+// Attention of one head over all n patches (q, k, v head-major), for 128 queries a block (16 a wave), without the scores in
+// memory: Q K^T and P V with fp16 WMMA (fp32 accumulators), an online softmax in fp32 registers, 32 keys at a time through
+// LDS, the next 32 loaded into registers while these are used (a large image's keys come from DRAM). In the WMMA
+// layouts (wave32) lanes l and l + 16 both hold row / column l of A / B, and accumulator element i of lane l is row
+// 2i + l / 16, column l % 16, so a query's softmax statistics sit in the same element of every accumulator it touches.
+typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+constexpr int FA_WAVES = 8, FA_Q = 16 * FA_WAVES, FA_K = 32, FA_PAD = 8, FA_LOADS = FA_K * VHD / 8 / (32 * FA_WAVES);   // the pad keeps LDS rows 16-byte aligned and off one bank
+__device__ __forceinline__ h16 ld16(const u16 *p) { union { h16 h; uint4 u[2]; } v; v.u[0] = ((const uint4 *)p)[0]; v.u[1] = ((const uint4 *)p)[1]; return v.h; }
+__global__ __launch_bounds__(32 * FA_WAVES) void k_flash(const u16 *q, const u16 *k, const u16 *v, int n, float scale, u16 *out) {
+  __shared__ __attribute__((aligned(16))) u16 ks[FA_K][VHD + FA_PAD], vt[VHD][FA_K + FA_PAD], ps[FA_WAVES][16][FA_K + FA_PAD];
+  const int lane = threadIdx.x & 31, col = lane & 15, half = lane >> 4, wave = threadIdx.x >> 5, h = blockIdx.y;
+  const int q0 = blockIdx.x * FA_Q + wave * 16, qr = q0 + col;
+  q += (i64)h * n * VHD; k += (i64)h * n * VHD; v += (i64)h * n * VHD;
+  h16 qf[VHD / 16];
+  for (int g = 0; g < VHD / 16; ++g) qf[g] = qr < n ? ld16(q + (i64)qr * VHD + g * 16) : h16{};
+  uint4 kn[FA_LOADS], vn[FA_LOADS];   // the next key block: chunk threadIdx.x + j * blockDim.x of its FA_K x VHD values
+  const auto fetch = [&](int base) {
+    for (int j = 0; j < FA_LOADS; ++j) {
+      const int i = threadIdx.x + j * 32 * FA_WAVES, key = i / (VHD / 8); kn[j] = vn[j] = uint4{0, 0, 0, 0};
+      if (base + key < n) { kn[j] = ((const uint4 *)(k + (i64)base * VHD))[i]; vn[j] = ((const uint4 *)(v + (i64)base * VHD))[i]; }
+    }
+  };
+  fetch(0);
+  f8 o[VHD / 16]; float m[8], l[8]; const float sl = scale * 1.4426950408889634f;   // scores in log2 units
+  for (int t = 0; t < VHD / 16; ++t) o[t] = f8{};
+  for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
+  for (int base = 0; base < n; base += FA_K) {
+    __syncthreads();
+    for (int j = 0; j < FA_LOADS; ++j) {
+      const int i = threadIdx.x + j * 32 * FA_WAVES, key = i / (VHD / 8), c = (i % (VHD / 8)) * 8;
+      *(uint4 *)&ks[key][c] = kn[j]; const u16 *pv = (const u16 *)&vn[j];
+      for (int e = 0; e < 8; ++e) vt[c + e][key] = pv[e];
+    }
+    __syncthreads();
+    if (base + FA_K < n) fetch(base + FA_K);
+    f8 sc[2];
+    for (int t = 0; t < 2; ++t) {
+      f8 acc{}; const u16 *kr = &ks[t * 16 + col][0];
+      for (int g = 0; g < VHD / 16; ++g) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[g], ld16(kr + g * 16), acc);
+      const bool valid = base + t * 16 + col < n;
+      for (int i = 0; i < 8; ++i) sc[t][i] = valid ? acc[i] * sl : -INFINITY;
+    }
+    for (int i = 0; i < 8; ++i) {
+      float mx = fmaxf(sc[0][i], sc[1][i]);
+      for (int o2 = 1; o2 < 16; o2 <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o2));
+      const float mn = fmaxf(m[i], mx), corr = exp2f(m[i] - mn), p0 = exp2f(sc[0][i] - mn), p1 = exp2f(sc[1][i] - mn);
+      float sum = p0 + p1;
+      for (int o2 = 1; o2 < 16; o2 <<= 1) sum += __shfl_xor(sum, o2);
+      l[i] = l[i] * corr + sum; m[i] = mn;
+      for (int t = 0; t < VHD / 16; ++t) o[t][i] *= corr;
+      ps[wave][2 * i + half][col] = __half_as_ushort(__float2half_rn(p0)); ps[wave][2 * i + half][16 + col] = __half_as_ushort(__float2half_rn(p1));
+    }
+    __syncthreads();
+    const h16 pa0 = ld16(&ps[wave][col][0]), pa1 = ld16(&ps[wave][col][16]);
+    for (int t = 0; t < VHD / 16; ++t) {
+      o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa0, ld16(&vt[t * 16 + col][0]), o[t]);
+      o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa1, ld16(&vt[t * 16 + col][16]), o[t]);
+    }
+  }
+  for (int i = 0; i < 8; ++i) {
+    const int row = q0 + 2 * i + half; if (row >= n) continue; const float inv = 1.f / l[i];
+    for (int t = 0; t < VHD / 16; ++t) out[(i64)row * VD + h * VHD + t * 16 + col] = to_h(o[t][i] * inv);
+  }
+}
 int Grid(i64 n) { return static_cast<int>(std::min<i64>((n + 255) / 256, 65535)); }
 
 }  // namespace
@@ -113,7 +165,7 @@ int Grid(i64 n) { return static_cast<int>(std::min<i64>((n + 255) / 256, 65535))
 // hipblasGemmStridedBatchedEx; through hipBLASLt, and through hipBLAS where hipBLASLt has no algorithm. The first product of a
 // shape times up to 16 of the heuristic's candidates on its operands and keeps the fastest (NEMOCHONK_VISION_TUNE=0 takes the
 // first): on gfx1151 the heuristic's first choice ran the projections and feed-forward products about 4 times slower, and a
-// first encode with tuning takes about as long as one without (33 x 55 tokens: 8.6 s, then 4.9 s; hipBLAS alone 10.5 s).
+// first encode with tuning takes about as long as one without.
 class LtGemm {
  public:
   LtGemm() {
@@ -252,43 +304,31 @@ void VisionEncoder::Encode(const VisionImage &image, std::vector<std::uint16_t> 
   } prof{m.q, std::getenv("NEMOCHONK_VISION_PROFILE") != nullptr, {}};
   prof("start");
   F pix(image.pixels.size()); Check(hipMemcpyAsync(pix.p, image.pixels.data(), image.pixels.size() * 4, hipMemcpyHostToDevice, m.q), "pixels");
-  F h(N * VD), y(N * VD), big(N * 2 * VFF); B x(N * PATCH_IN > N * VD ? N * PATCH_IN : N * VD), qb(N * VD), kb(N * VD), vb(N * VD), act(N * VFF);
+  // Matrix products run on a whole number of 1024-patch rows (the rows past N are left unset and unused): hipBLASLt's algorithm
+  // is timed per shape, and this bounds a process to 12 sizes of them instead of one per image size.
+  const i64 NP = (N + 1023) / 1024 * 1024, MP = NP / (kMerge * kMerge); const int TN = static_cast<int>(NP), TM = static_cast<int>(MP);
+  F h(NP * VD), y(NP * VD), big(NP * 2 * VFF); B x(NP * PATCH_IN > NP * VD ? NP * PATCH_IN : NP * VD), qb(NP * VD), kb(NP * VD), vb(NP * VD), act(NP * VFF);
   k_patchify<<<static_cast<int>(N), 256, 0, m.q>>>(pix.p, H, W, x.p);
-  m.Gemm(m.conv, x.p, y.p, static_cast<int>(N), VD, PATCH_IN);
+  m.Gemm(m.conv, x.p, y.p, TN, VD, PATCH_IN);
   k_rms<<<static_cast<int>(N), 256, 0, m.q>>>(y.p, VD, m.ln_pre, nullptr, h.p, VEPS);
-  // Attention scores for `group` heads at a time: N x N fp32 and their bf16 probabilities each.
-  const i64 group = std::clamp<i64>(static_cast<i64>(SCORE_BUDGET / (static_cast<std::size_t>(N) * N * 4)), 1, VH);
-  F scores(group * N * N); B probs(group * N * N); F attn(N * VD);
-  constexpr float one = 1.f, zero = 0.f; const float scale = 1.f / std::sqrt(static_cast<float>(VHD));
+  const float scale = 1.f / std::sqrt(static_cast<float>(VHD));
   for (const auto &l : m.layers) {
     k_rms<<<static_cast<int>(N), 256, 0, m.q>>>(h.p, VD, l.n1, x.p, nullptr, VEPS); prof("elementwise");
-    m.Gemm(l.qkv, x.p, big.p, static_cast<int>(N), 3 * VD, VD); prof("proj");
-    k_rope_split<<<static_cast<int>(N), 256, 0, m.q>>>(big.p, pcol, qb.p, kb.p, vb.p); prof("elementwise");
-    for (i64 h0 = 0; h0 < VH; h0 += group) {
-      const int g = static_cast<int>(std::min<i64>(group, VH - h0));
-      // Row-major S_h[q][k] = Q_h K_h^T, which column-major is S^T = K_h^T^T Q_h^T.
-      if (!m.lt.Run(m.q, true, false, static_cast<int>(N), static_cast<int>(N), VHD, 1.f, kb.p + h0 * VHD, VD, VHD, qb.p + h0 * VHD, VD, VHD, scores.p, static_cast<int>(N), N * N, g))
-        CheckBlas(hipblasGemmStridedBatchedEx(m.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, static_cast<int>(N), static_cast<int>(N), VHD, &one, kb.p + h0 * VHD, HIP_R_16F, VD, VHD,
-                                            qb.p + h0 * VHD, HIP_R_16F, VD, VHD, &zero, scores.p, HIP_R_32F, static_cast<int>(N), N * N, g, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "scores"); prof("scores");
-      k_softmax<<<static_cast<int>(g * N), 256, 0, m.q>>>(scores.p, N, scale, probs.p); prof("softmax");
-      // Row-major O_h[q][d] = P_h V_h: column-major O^T = V^T P^T.
-      // hipBLASLt's kernels for this shape (m = 128) are several times slower than hipBLAS's.
-      CheckBlas(hipblasGemmStridedBatchedEx(m.blas, HIPBLAS_OP_N, HIPBLAS_OP_N, VHD, static_cast<int>(N), static_cast<int>(N), &one, vb.p + h0 * VHD, HIP_R_16F, VD, VHD,
-                                            probs.p, HIP_R_16F, static_cast<int>(N), N * N, &zero, attn.p + h0 * VHD, HIP_R_32F, VD, VHD, g, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "values"); prof("values");
-    }
-    k_to_f16<<<Grid(N * VD), 256, 0, m.q>>>(attn.p, N * VD, x.p); prof("elementwise");
-    m.Gemm(l.wo, x.p, y.p, static_cast<int>(N), VD, VD); prof("proj");
+    m.Gemm(l.qkv, x.p, big.p, TN, 3 * VD, VD); prof("proj");
+    k_rope_split<<<static_cast<int>(N), 256, 0, m.q>>>(big.p, pcol, N, qb.p, kb.p, vb.p); prof("elementwise");
+    k_flash<<<dim3(static_cast<unsigned>((N + FA_Q - 1) / FA_Q), VH), 32 * FA_WAVES, 0, m.q>>>(qb.p, kb.p, vb.p, static_cast<int>(N), scale, x.p); prof("attention");
+    m.Gemm(l.wo, x.p, y.p, TN, VD, VD); prof("proj");
     k_add<<<Grid(N * VD), 256, 0, m.q>>>(h.p, y.p, N * VD); k_rms<<<static_cast<int>(N), 256, 0, m.q>>>(h.p, VD, l.n2, x.p, nullptr, VEPS); prof("elementwise");
-    m.Gemm(l.ff13, x.p, big.p, static_cast<int>(N), 2 * VFF, VD); prof("ffn");
+    m.Gemm(l.ff13, x.p, big.p, TN, 2 * VFF, VD); prof("ffn");
     k_swiglu<<<Grid(N * VFF), 256, 0, m.q>>>(big.p, N, act.p); prof("elementwise");
-    m.Gemm(l.w2, act.p, y.p, static_cast<int>(N), VD, VFF, ACT_SCALE); prof("ffn");
+    m.Gemm(l.w2, act.p, y.p, TN, VD, VFF, ACT_SCALE); prof("ffn");
     k_add<<<Grid(N * VD), 256, 0, m.q>>>(h.p, y.p, N * VD); prof("elementwise");
   }
   k_rms<<<static_cast<int>(N), 256, 0, m.q>>>(h.p, VD, m.proj_norm, x.p, nullptr, VEPS);
   k_unfold<<<static_cast<int>(M), 256, 0, m.q>>>(x.p, pcol, qb.p);   // M x 8192 bf16 = N x 2048: fits in qb
-  m.Gemm(m.merge, qb.p, y.p, static_cast<int>(M), VD, VD * 4); k_to_f16<<<Grid(M * VD), 256, 0, m.q>>>(y.p, M * VD, x.p);
-  m.Gemm(m.w_in, x.p, big.p, static_cast<int>(M), OUT, VD); k_gelu_tanh<<<Grid(M * OUT), 256, 0, m.q>>>(big.p, M * OUT, act.p);
-  m.Gemm(m.w_out, act.p, big.p, static_cast<int>(M), OUT, OUT); k_to_bf16<<<Grid(M * OUT), 256, 0, m.q>>>(big.p, M * OUT, kb.p);   // M x 3072 <= N x 2048
+  m.Gemm(m.merge, qb.p, y.p, TM, VD, VD * 4); k_to_f16<<<Grid(M * VD), 256, 0, m.q>>>(y.p, M * VD, x.p);
+  m.Gemm(m.w_in, x.p, big.p, TM, OUT, VD); k_gelu_tanh<<<Grid(M * OUT), 256, 0, m.q>>>(big.p, M * OUT, act.p);
+  m.Gemm(m.w_out, act.p, big.p, TM, OUT, OUT); k_to_bf16<<<Grid(M * OUT), 256, 0, m.q>>>(big.p, M * OUT, kb.p);   // MP x 3072 <= NP x 2048
   out->resize(static_cast<std::size_t>(M) * OUT);
   Check(hipMemcpyAsync(out->data(), kb.p, out->size() * 2, hipMemcpyDeviceToHost, m.q), "embeddings"); Check(hipStreamSynchronize(m.q), "vision encode");
 }

@@ -18,5 +18,5 @@ gufo_extension_target(
 )
 if(TARGET gufo_nemochonk_text)
   gufo_extension_hip_sources(gufo_nemochonk_text SOURCES src/engine.hip src/vision.hip)
-  target_link_libraries(gufo_nemochonk_text PRIVATE roc::hipblas)
+  target_link_libraries(gufo_nemochonk_text PRIVATE roc::hipblas roc::hipblaslt)
 endif()
